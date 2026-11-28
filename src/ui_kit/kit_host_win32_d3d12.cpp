@@ -456,7 +456,7 @@ bool Host::CreateWindowAndFrame() {
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst_;
     wc.hIcon = LoadIconW(inst_, MAKEINTRESOURCEW(cfg_.icon_resource_id));
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));  // IDC_ARROW, with or without UNICODE defined
     wc.lpszClassName = class_name_.c_str();
     if (!RegisterClassExW(&wc)) {
         // A previous run that could not unregister (or another module) owns the name: try once more.
