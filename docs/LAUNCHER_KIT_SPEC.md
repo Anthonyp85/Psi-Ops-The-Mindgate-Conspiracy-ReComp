@@ -1121,7 +1121,10 @@ and programmatic focus (start-up, search jumps) does not show it until navigatio
 | modal content (quick-find list, game modals) | |
 
 The content column and the status bar chips share one navigation scope: D-pad Down from the last content
-item reaches the chips, Up from a chip returns to the visible content.
+item reaches the chips, Up from a chip returns to the visible content. While there are unsaved changes,
+Down from the content MUST land on the Save chip, wherever the two chips sit relative to the control it
+came from: the shell keeps the Exit chip out of the D-pad order until a status chip has focus, and from
+there Left / Right move between Save and Exit. With nothing to save, Down lands on the Exit chip.
 
 End-of-page scrolling: when D-pad Down / Up on the last / first focusable item does not move focus
 (trailing rows without a focusable control), the content scrolls one row (`row_min_height`) instead,

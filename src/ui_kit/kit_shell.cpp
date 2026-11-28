@@ -1185,6 +1185,11 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
         }
         const float sch = Dp(kStatusChipHDp);
         const float scy = Snap(fb.y + (fh - sch) * 0.5f);
+        // While there are unsaved changes, D-pad Down from the page must land on the Save chip, not on the Exit
+        // chip that happens to be nearer to most controls. So Exit stays out of the D-pad order until a status
+        // chip has focus; from there Left / Right move between the two.
+        const bool exit_after_save =
+            dirty && !ImGui::GetStateStorage()->GetBool(ImGui::GetID("##ui_kit_status_chip_focus"), false);
         // Shown when there are no window buttons, and always while a gamepad is connected: a controller cannot
         // reach the title bar's close button, so it needs an exit it can focus.
         if (!config.show_window_buttons || input.has_gamepad) {
@@ -1199,10 +1204,11 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
             const float w = ChipWidth(look, label, ChipHasIcon(Icon::Exit, false));
             rx -= w;
             ImVec4 r{};
-            if (hold_status_chips) ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+            const bool exit_no_nav = hold_status_chips || exit_after_save;
+            if (exit_no_nav) ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
             if (Chip("##ui_kit_exit", ImVec2(rx, scy), w, sch, label, Icon::Exit, false, look, true, &r)) res.exit = true;
             chip_focused = chip_focused || ImGui::IsItemFocused();
-            if (hold_status_chips) ImGui::PopItemFlag();
+            if (exit_no_nav) ImGui::PopItemFlag();
             rx -= Dp(kStatusGapDp);
         }
 
@@ -1269,6 +1275,7 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
         const bool up = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadUp, true) ||
                         ((io.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard) && ImGui::IsKeyPressed(ImGuiKey_UpArrow, true));
         rst->SetBool(k_up, chip_focused && up && !blocked);
+        rst->SetBool(ImGui::GetID("##ui_kit_status_chip_focus"), chip_focused);
     }
 
     // ---- Centred title (after every switch of this frame, so it names the page being shown) ----------------
