@@ -17,8 +17,8 @@
 // Title-bar controls (search pill, chips, Play chip, window buttons) and the tab / rail items are not in
 // D-pad order (ImGuiItemFlags_NoNav); Ctrl+F lifts that for the pill on the frame it takes focus.
 //
-// Every rounded shape goes through draw::Panel / draw::GlassPane so the Software tier can swap them for
-// cheaper geometry in one place.
+// Every rounded shape goes through draw::Fill / draw::Stroke (or Panel / GlassPane built on them), so the
+// Software tier stays on its fast path. Focus-driven washes show only while navigation is visible.
 
 #include "kit_shell.h"
 
@@ -73,7 +73,9 @@ const char* const kQuickFindId = "##ui_kit_quick_find";
 
 // Status-bar hints: gamepad glyphs follow ShellConfig::pad_style; keyboard names pass through HintBar as-is.
 const Hint kPadHints[] = {{"LB RB", "Page"}, {"A", "Select"}, {"Back", "Find setting"}, {"Start", "Play"}};
-const Hint kKeyHints[] = {{"Ctrl+Tab", "Page"}, {"Ctrl+F", "Search"}, {"Enter", "Select"}};
+// Ctrl+Tab is not used: holding Ctrl after Tab opens Dear ImGui's own window list (not disableable through
+// the public API).
+const Hint kKeyHints[] = {{"Ctrl+PgUp PgDn", "Page"}, {"Ctrl+F", "Search"}, {"Enter", "Select"}};
 const Hint kQuickPadHints[] = {{"A", "Go"}, {"B", "Close"}, {"LB RB", "Page group"}};
 const Hint kQuickKeyHints[] = {{"Enter", "Go"}, {"Esc", "Close"}};
 
@@ -132,36 +134,9 @@ ImU32 OpaqueOverBase(ImU32 c) {
     return Mix(T().surface_base | IM_COL32_A_MASK, c | IM_COL32_A_MASK, a);
 }
 
-// Exact width of a HintBar row. HintBar lays out from the font and the glyph table, so it is drawn once off
-// screen per distinct row and the width read back from its item rect; the result is cached.
+// Width of a HintBar row (same layout code as HintBar, nothing drawn).
 float MeasureHints(const Hint* hints, int count, PadStyle style) {
-    struct Entry {
-        const Hint* hints = nullptr;
-        int count = 0;
-        PadStyle style = PadStyle::Xbox;
-        const ImFont* font = nullptr;
-        float font_size = 0.0f;
-        float scale = 0.0f;
-        float width = 0.0f;
-    };
-    static Entry cache[6];
-    static int next = 0;
-    const ImFont* f = FontCaption();
-    const float scale = T().scale;
-    for (const Entry& e : cache) {
-        if (e.hints == hints && e.count == count && e.style == style && e.font == f && e.font_size == f->FontSize &&
-            e.scale == scale) {
-            return e.width;
-        }
-    }
-    const ImVec2 keep = ImGui::GetCursorScreenPos();
-    ImGui::SetCursorScreenPos(ImVec2(-100000.0f, -100000.0f));
-    HintBar(hints, count, style);
-    const float w = std::ceil(ImGui::GetItemRectSize().x);
-    ImGui::SetCursorScreenPos(keep);
-    cache[next] = Entry{hints, count, style, f, f->FontSize, scale, w};
-    next = (next + 1) % int(sizeof(cache) / sizeof(cache[0]));
-    return w;
+    return std::ceil(HintBarSize(hints, count, style).x);
 }
 
 // Clears the navigation focus so a SetKeyboardFocusHere request made next cannot be cancelled. In v1.91.0 a
@@ -189,6 +164,7 @@ struct ChipLook {
     ImFont* font = nullptr;
     float pad_x = 10.0f;  // dp
     float icon_dp = 13.0f;
+    ImU32 under = 0;  // surface the chip sits on (software tier pre-mix); 0 = the bars' Glass::Strong
 };
 
 float ChipWidth(const ChipLook& look, const char* label, bool has_icon) {
@@ -229,7 +205,8 @@ bool Chip(const char* id, ImVec2 p, float w, float h, const char* label, Icon ic
     const float hv = motion::Tween(Salt(iid, 1), (hov || act) ? 1.0f : 0.0f, t.dur_fast);
     const ImVec2 b(p.x + w, p.y + h);
     const float r = Dp(t.radius_sm);
-    draw::Panel(dl, p, b, r, A(Mix(look.fill, look.fill_hover, hv)), A(look.border));
+    const ImU32 under = look.under ? look.under : t.glass_strong;
+    draw::Panel(dl, p, b, r, A(Mix(look.fill, look.fill_hover, hv)), A(look.border), under);
     const bool has_icon = ChipHasIcon(icon, spinner);
     const float isz = Dp(look.icon_dp);
     const float tw = TextW(look.font, label);
@@ -261,7 +238,7 @@ bool WindowButton(const char* id, ImVec2 p, Icon icon, bool danger, ImVec4* out_
     const ImVec2 b(p.x + sz.x, p.y + sz.y);
     if (hv > 0.001f) {
         const ImU32 fill = danger ? MulAlpha(t.bad.bg, 2.6f) : t.raised_hover;
-        draw::Panel(dl, p, b, Dp(t.radius_sm), A(MulAlpha(fill, hv)), 0);
+        draw::Fill(dl, p, b, Dp(t.radius_sm), A(MulAlpha(fill, hv)), t.glass_strong);
     }
     const ImU32 col = A(Mix(t.text_secondary, danger ? t.bad.fg : t.text_primary, hv));
     const float s = Dp(14);
@@ -355,7 +332,8 @@ int DrawSearchResults(const ImVec4& pill, const std::vector<const SearchEntry*>&
     if (open) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const ImVec2 a = pos, b(pos.x + w, pos.y + h);
-        draw::Panel(dl, a, b, Dp(t.radius_md), OpaqueOverBase(t.glass_strong), t.border_strong);
+        const ImU32 panel = OpaqueOverBase(t.glass_strong);
+        draw::Panel(dl, a, b, Dp(t.radius_md), panel, t.border_strong, panel);
         const bool win_hovered = ImGui::IsWindowHovered();
         if (results.empty()) {
             Label(dl, fb, a.x + Dp(14), LineY(a.y + pad, row_h, fb), t.text_tertiary, "No matching settings",
@@ -365,8 +343,9 @@ int DrawSearchResults(const ImVec4& pill, const std::vector<const SearchEntry*>&
             const SearchEntry& e = *results[size_t(i)];
             const ImVec2 ra(a.x + pad, a.y + pad + float(i) * row_h), rb(b.x - pad, ra.y + row_h);
             const bool hov = win_hovered && ImGui::IsMouseHoveringRect(ra, rb);
+            // The cursor follows Up / Down typed into the pill (a selection, not navigation focus).
             if (i == cursor || hov) {
-                draw::Panel(dl, ra, rb, Dp(t.radius_sm), i == cursor ? t.accent_subtle : t.glass_subtle, 0);
+                draw::Fill(dl, ra, rb, Dp(t.radius_sm), i == cursor ? t.accent_subtle : t.glass_subtle, panel);
             }
             if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) picked = i;
             const float block = fb->FontSize + Dp(2) + fc->FontSize;
@@ -419,9 +398,11 @@ void DrawQuickFind(const ShellConfig& config, ShellState& state, const ShellCall
     dl->PushClipRect(ImVec2(0.0f, 0.0f), disp, false);
     dl->AddRectFilled(ImVec2(0.0f, 0.0f), disp, t.overlay_scrim);
     dl->PopClipRect();
-    draw::Panel(dl, p0, p1, Dp(t.radius_lg), OpaqueOverBase(t.glass_strong), t.border_strong);
+    const ImU32 panel = OpaqueOverBase(t.glass_strong);
+    draw::Panel(dl, p0, p1, Dp(t.radius_lg), panel, t.border_strong, panel);
 
     ImFont* fs = FontStrong();
+    ImFont* fcs = FontCaptionStrong();
     ImFont* fb = FontBody();
     ImFont* fc = FontCaption();
     const float pad = Dp(16);
@@ -483,7 +464,7 @@ void DrawQuickFind(const ShellConfig& config, ShellState& state, const ShellCall
                 last_page = e.page_index;
                 const ImVec2 c = ImGui::GetCursorScreenPos();
                 const float cap_h = Dp(i == 0 ? 22 : 30);
-                Label(ldl, fc, c.x + Dp(8), c.y + cap_h - fc->FontSize - Dp(4), t.text_tertiary, e.page_title,
+                Label(ldl, fcs, c.x + Dp(8), c.y + cap_h - fcs->FontSize - Dp(4), t.text_tertiary, e.page_title,
                       row_w - Dp(16));
                 ImGui::Dummy(ImVec2(row_w, cap_h));
             }
@@ -495,9 +476,9 @@ void DrawQuickFind(const ShellConfig& config, ShellState& state, const ShellCall
             const bool hov = ImGui::IsItemHovered();
             if (foc) state.palette_cursor = i;
             const ImVec2 b(a.x + row_w, a.y + Dp(kQuickRowDp));
-            if (i == state.palette_cursor || hov) {
-                draw::Panel(ldl, a, b, Dp(t.radius_sm), i == state.palette_cursor ? t.accent_subtle : t.glass_subtle, 0);
-            }
+            // Focus wash only while navigation is visible (the focus ring follows the same rule); hover always.
+            const bool cur = i == state.palette_cursor && io.NavVisible;
+            if (cur || hov) draw::Fill(ldl, a, b, Dp(t.radius_sm), cur ? t.accent_subtle : t.glass_subtle, panel);
             const char* desc = e.meta && e.meta->description ? e.meta->description : "";
             const float block = fb->FontSize + (*desc ? Dp(1) + fc->FontSize : 0.0f);
             const float y = Snap(a.y + (Dp(kQuickRowDp) - block) * 0.5f);
@@ -519,11 +500,10 @@ void DrawQuickFind(const ShellConfig& config, ShellState& state, const ShellCall
     ImGui::SetCursorScreenPos(ImVec2(Snap(p1.x - pad - hint_w), LineY(p1.y - foot_h, foot_h, fc) - Dp(3)));
     HintBar(hints, hint_n, style);
 
-    // A / Enter fall back to the cursor row when no row reported a press this frame (for example right after
-    // opening, before navigation highlight is shown).
+    // A / Enter fall back to the highlighted cursor row when no row reported a press this frame.
     const bool confirm = ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false) || ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
                          ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
-    if (picked < 0 && confirm && count > 0 && !appearing) picked = state.palette_cursor;
+    if (picked < 0 && confirm && count > 0 && !appearing && io.NavVisible) picked = state.palette_cursor;
     bool close = !state.palette_open || input.modal_blocking;
     if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) close = true;
     if (picked >= 0 && picked < count) {
@@ -666,7 +646,6 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
         int dir = 0;
         if (input.page_prev) --dir;
         if (input.page_next) ++dir;
-        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Tab, true)) dir += io.KeyShift ? -1 : 1;
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_PageUp, true)) --dir;
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_PageDown, true)) ++dir;
         if (dir != 0) {
@@ -721,8 +700,17 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
         const float m = Dp(kMarkDp);
         const ImVec2 c(left_end + m * 0.5f, Snap(tb_cy));
         const float th = std::max(1.0f, Dp(1.5f));
-        dl->AddCircle(c, m * 0.34f, t.accent_bright, 0, th);
-        dl->AddCircleFilled(c, std::max(1.5f, m * 0.12f), t.accent_bright, 0);
+        const float ro = Snap(m * 0.34f), ri = std::max(2.0f, Snap(m * 0.13f));
+        if (t.tier == RenderTier::Software) {
+            // The software Stroke is a staircase that reads as a square at this size; a disc with an opaque
+            // bar-coloured hole (glass_strong is opaque on this tier) keeps the ring round on the fast path.
+            const float rh = std::max(1.0f, ro - th);
+            draw::Fill(dl, ImVec2(c.x - ro, c.y - ro), ImVec2(c.x + ro, c.y + ro), ro, t.accent_bright, t.glass_strong);
+            draw::Fill(dl, ImVec2(c.x - rh, c.y - rh), ImVec2(c.x + rh, c.y + rh), rh, t.glass_strong, t.glass_strong);
+        } else {
+            draw::Stroke(dl, ImVec2(c.x - ro, c.y - ro), ImVec2(c.x + ro, c.y + ro), ro, t.accent_bright, th, t.glass_strong);
+        }
+        draw::Fill(dl, ImVec2(c.x - ri, c.y - ri), ImVec2(c.x + ri, c.y + ri), ri, t.accent_bright, t.glass_strong);
         left_end += m;
     }
 
@@ -917,14 +905,17 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
             clicked = NavRail("##ui_kit_rail", items.data(), page_count, state.active, L.nav.z - L.nav.x);
         } else {
             const float W = L.nav.z - L.nav.x;
-            const float region = std::max(1.0f, std::min(float(page_count) * Dp(kTabDp) + 2.0f * Dp(kTrackPadDp),
-                                                         W - 2.0f * Dp(kSideMarginDp)));
+            // 105 dp per tab plus the track padding, shrunk evenly when the window is narrower; the child region
+            // and the track then have exactly the same width.
+            const float track_pad = 2.0f * Dp(kTrackPadDp);
+            const float avail = std::max(1.0f, W - 2.0f * Dp(kSideMarginDp));
+            const float tab_w = std::max(1.0f, std::min(Dp(kTabDp), std::floor((avail - track_pad) / float(page_count))));
+            const float region = float(page_count) * tab_w + track_pad;
             // Collapse to icons when the labels cannot fit (TabStrip would otherwise ellipsize them).
             ImFont* fs = FontStrong();
             float widest = 0.0f;
             for (const NavItem& it : items) widest = std::max(widest, TextW(fs, it.label));
-            const float natural = std::max(Dp(96), std::ceil(widest + Dp(36)));
-            const bool icons_only = HasIcons() && float(page_count) * natural + 2.0f * Dp(kTrackPadDp) > region + 0.5f;
+            const bool icons_only = HasIcons() && widest + Dp(20) > tab_w;
             if (icons_only) {
                 for (int i = 0; i < page_count; ++i) {
                     items[size_t(i)].icon = pages[i].icon;
@@ -938,7 +929,7 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
                                                ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
                                                    ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNav);
             ImGui::PopStyleVar();
-            if (vis) clicked = TabStrip("##ui_kit_tabstrip", items.data(), page_count, state.active);
+            if (vis) clicked = TabStrip("##ui_kit_tabstrip", items.data(), page_count, state.active, tab_w);
             ImGui::EndChild();
         }
         if (clicked >= 0 && !blocked) SwitchPage(state, cb, page_count, clicked);
@@ -982,16 +973,8 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
                 for (int k = 0; k < na; ++k) acts[k] = InfoBarAction{b.actions[size_t(k)].label.c_str(), b.actions[size_t(k)].primary};
                 bool dismissed = false;
                 const int action = InfoBar("##ui_kit_banner", b.severity, b.title.c_str(), b.message.c_str(), acts, na,
-                                           b.dismissible ? &dismissed : nullptr);
-                if (b.progress >= -1.0f) {
-                    // Along the bottom, inside the banner's padding, aligned with its text column.
-                    const ImVec2 bmin = ImGui::GetItemRectMin(), bmax = ImGui::GetItemRectMax();
-                    const ImVec2 after = ImGui::GetCursorScreenPos();
-                    const float x0 = bmin.x + Dp(44), x1 = bmax.x - Dp(14);
-                    ImGui::SetCursorScreenPos(ImVec2(x0, bmax.y - Dp(10)));
-                    Progress(b.progress >= 0.0f ? std::min(b.progress, 1.0f) : -1.0f, nullptr, std::max(Dp(24), x1 - x0));
-                    ImGui::SetCursorScreenPos(after);
-                }
+                                           b.dismissible ? &dismissed : nullptr,
+                                           b.progress >= 0.0f ? std::min(b.progress, 1.0f) : b.progress);
                 if (action >= 0 && b.on_action) b.on_action(action);
                 if (dismissed && b.on_dismiss) b.on_dismiss();
                 ImGui::PopID();
@@ -1001,7 +984,7 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
             if (page_count > 0) {
                 // After a switch, keyboard / gamepad focus moves to the page's first item (unless a search jump
                 // is about to focus a specific row). No highlight is forced: the ring shows once nav is in use.
-                const bool row_focus = IsSettingFocusPending(nullptr);
+                const bool row_focus = AnySettingFocusPending();
                 ImGuiStorage* cst = ImGui::GetStateStorage();
                 const ImGuiID cleared_key = ImGui::GetID("##ui_kit_row_focus_cleared");
                 if (appearing && state.prev_active >= 0 && !row_focus && (nav_switch || io.NavVisible)) {
@@ -1099,7 +1082,7 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
         if (!status.empty()) {
             const float d = Dp(7);
             const ImVec2 da(lx, Snap(fb.y + (fh - d) * 0.5f));
-            draw::Panel(dl, da, ImVec2(da.x + d, da.y + d), d * 0.5f, DotColour(sev), 0);
+            draw::Fill(dl, da, ImVec2(da.x + d, da.y + d), d * 0.5f, DotColour(sev), t.glass_strong);
             const float tx = lx + d + Dp(7);
             const float room = limit - tx - (dirty ? save_w + Dp(kStatusGapDp) : 0.0f);
             Label(dl, fc, tx, LineY(fb.y, fh, fc), t.text_secondary, status.c_str(), room);

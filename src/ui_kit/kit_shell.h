@@ -11,8 +11,9 @@
 // Input handled by the shell:
 //   gamepad   L1 / R1 previous / next page (wraps), Start plays when can_play(), Back toggles quick find
 //             (D-pad moves, A picks, B or Back closes, L1 / R1 jump between page groups).
-//   keyboard  Ctrl+Tab / Ctrl+Shift+Tab (and Ctrl+PgDn / Ctrl+PgUp) cycle pages, Ctrl+F focuses the search
-//             pill; in the pill Up / Down move through the results, Enter picks, Escape clears.
+//   keyboard  Ctrl+PgDn / Ctrl+PgUp cycle pages, Ctrl+F focuses the search pill; in the pill Up / Down move
+//             through the results, Enter picks, Escape clears. Ctrl+Tab is deliberately unbound: holding Ctrl
+//             after Tab opens Dear ImGui's own window list, which the public API cannot disable.
 // D-pad order: the page content, then the status bar's Save chip (while dirty) and Exit chip. Title-bar
 // controls, tab segments and rail items are pointer-only (they all have a gamepad equivalent above).
 // While ShellInput::modal_blocking is set, page switching, Start, search and quick find are suspended;
