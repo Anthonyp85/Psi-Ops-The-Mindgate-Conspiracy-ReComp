@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // In-App Gamepad/Touch/Mouse XISO File Browser with Steam Deck microSD Quick-Jump
 // and live app::ValidateDiscImage() status badges. Drawn with the launcher kit (src/ui_kit/) as a modal panel
-// over its own scrim.
+// over its own scrim. The same browser also picks a background picture (OpenOptions / PictureOptions).
 
 #pragma once
 
@@ -14,15 +14,37 @@
 
 namespace file_browser_ui {
 
+// What the browser is choosing. The defaults are the disc-image browser (every existing call); a picture
+// browser passes PictureOptions().
+struct OpenOptions {
+    std::string title = "Choose your disc image";
+    // Lower-case file name endings listed while the filter toggle is on (".iso" also matches ".xiso.iso").
+    std::vector<std::string> extensions = {".iso", ".xiso"};
+    std::string filter_label = "Disc images only";
+    std::string type_label = "Disc image";  // Type column for a matching file
+    std::string select_label = "Select disc image";
+    std::string empty_label = "No folders or disc images here.";  // empty folder while filtering
+    std::string hint = "Highlight a .xiso.iso or .iso file to check that it is the retail game disc.";
+    ui_kit::Icon icon = ui_kit::Icon::Disc;  // title icon and matching-file icon
+    // true: a highlighted file is checked with app::ValidateDiscImage and only a verified image can be
+    // selected (A / Enter first checks, then selects). false: any matching file is selectable at once.
+    bool validate_disc = true;
+};
+
+// The same browser for a PNG or BMP picture (no disc validation).
+OpenOptions PictureOptions();
+
 class FileBrowserUi {
 public:
-    void Open(const std::filesystem::path& start_dir = {});
+    // start_dir empty: the configured disc image's folder (disc mode) or the game folder.
+    void Open(const std::filesystem::path& start_dir = {}, const OpenOptions& options = OpenOptions{});
     void Close();
     bool IsOpen() const { return open_; }
 
     // Draws the modal file browser inside an active ImGui frame (a full-display window: scrim plus centred
     // panel, so the caller needs no scrim or background of its own).
-    // Returns true when the user confirmed a valid disc image (path written to out_selected).
+    // Returns true when the user confirmed a file: a verified disc image, or in picture mode any listed
+    // picture (path written to out_selected).
     bool Draw(std::filesystem::path& out_selected);
 
 private:
@@ -46,7 +68,11 @@ private:
     // True when entry `idx` is a file whose cached validation result is the current one and passed.
     bool IsVerified(int idx) const;
     bool HasResultFor(int idx) const;
+    bool Matches(const std::string& name) const;  // file name ends with one of opts_.extensions
+    // Entry `idx` is a file that can be confirmed now (verified disc image, or a matching picture).
+    bool CanConfirm(int idx) const;
 
+    OpenOptions opts_{};
     bool open_ = false;
     bool iso_filter_only_ = true;
     std::filesystem::path current_dir_;

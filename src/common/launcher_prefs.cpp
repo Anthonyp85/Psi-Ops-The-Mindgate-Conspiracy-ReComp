@@ -9,6 +9,8 @@
 
 #include <toml++/toml.hpp>
 
+#include "ui_kit/kit_tokens.h"
+
 namespace launcher_prefs {
 
 namespace {
@@ -43,9 +45,21 @@ constexpr const char* kBlurs[] = {"strong", "light", "off"};
 
 Prefs& Get() { return g_prefs; }
 
+std::string ValidAccent(std::string_view id) {
+    const std::string s = LowerAscii(id);
+    if (s.empty()) return s;
+    int n = 0;
+    const ui_kit::AccentSwatch* sw = ui_kit::AccentSwatches(&n);
+    for (int i = 0; sw && i < n; ++i) {
+        if (s == sw[i].id) return s;
+    }
+    return std::string();  // unknown id: the game's own accent
+}
+
 void Sanitize(Prefs& p) {
     const Prefs d{};
     p.layout = OneOf(p.layout, kLayouts, d.layout.c_str());
+    p.accent = ValidAccent(p.accent);
     p.backdrop = OneOf(p.backdrop, kBackdrops, d.backdrop.c_str());
     p.backdrop_blur = OneOf(p.backdrop_blur, kBlurs, d.backdrop_blur.c_str());
 }

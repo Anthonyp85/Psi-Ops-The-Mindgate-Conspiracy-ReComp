@@ -2,7 +2,9 @@
 // Pre-game launcher entry point. Runs the launcher kit shell through ui_kit::host::Run (Win32 + D3D12 on
 // Windows, SDL3 + SDL_Renderer on Linux / Steam Deck) with the Psi-Ops pages from launcher_pages, and owns
 // the hand-off to the game: save on Play, Start-release debounce, log markers, and strictly zero
-// settings.toml writes on an unconfigured exit, a window close or a capture.
+// settings.toml writes on an unconfigured exit, a window close or a capture. It also builds the launcher's
+// look (theme, shell layout, baked backdrop, including a user picture decoded with SDL3) at setup and again
+// live whenever the Appearance card changes it.
 
 #include "common/launcher_ui.h"
 
@@ -10,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -17,6 +20,9 @@
 #include <thread>
 #include <vector>
 
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_iostream.h>
+#include <SDL3/SDL_surface.h>
 #include <imgui.h>
 
 #include "app/app.h"
@@ -151,6 +157,178 @@ uk::BackdropBlur ToKitBlur(const std::string& key) {
     return uk::BackdropBlur::Strong;
 }
 
+// ---- User picture ----------------------------------------------------------------------------------------------
+//
+// Decoded with SDL3's built-in loader (BMP and PNG; no video device needed), converted to ImageRGBA8 and
+// handed to ui_kit::PrepareUserBackdrop by the caller. Nothing decoded is kept after the bake.
+
+constexpr uint64_t kPictureMaxBytes = 64ull << 20;
+constexpr int64_t kPictureMaxSide = 8192;
+
+struct PictureResult {
+    bool ok = false;
+    std::string badge;   // short status badge text
+    std::string reason;  // one sentence for the row description and the status bar
+    std::string info;    // "1920 x 1080 PNG"
+};
+
+PictureResult PictureFail(const char* badge, const char* reason) {
+    PictureResult r;
+    r.badge = badge;
+    r.reason = reason;
+    return r;
+}
+
+bool ReadWholeFile(const fs::path& p, uint64_t size, std::vector<uint8_t>& out) {
+#ifdef _WIN32
+    FILE* f = _wfopen(p.c_str(), L"rb");
+#else
+    FILE* f = std::fopen(p.c_str(), "rb");
+#endif
+    if (!f) return false;
+    out.resize(size_t(size));
+    const size_t got = size > 0 ? std::fread(out.data(), 1, out.size(), f) : 0;
+    std::fclose(f);
+    return got == out.size();
+}
+
+uint32_t Be32(const uint8_t* d) { return (uint32_t(d[0]) << 24) | (uint32_t(d[1]) << 16) | (uint32_t(d[2]) << 8) | d[3]; }
+uint32_t Le32(const uint8_t* d) { return uint32_t(d[0]) | (uint32_t(d[1]) << 8) | (uint32_t(d[2]) << 16) | (uint32_t(d[3]) << 24); }
+uint32_t Le16(const uint8_t* d) { return uint32_t(d[0]) | (uint32_t(d[1]) << 8); }
+
+enum class PicFormat { Unknown, Png, Bmp, Jpeg, OtherImage };
+
+// Recognises the format and reads the pixel size from the header, before anything is decoded.
+PicFormat SniffPicture(const std::vector<uint8_t>& d, int64_t& w, int64_t& h) {
+    w = h = 0;
+    const size_t n = d.size();
+    static const uint8_t kPng[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    if (n >= 8 && std::memcmp(d.data(), kPng, 8) == 0) {
+        if (n >= 24) {
+            w = int64_t(Be32(&d[16]));
+            h = int64_t(Be32(&d[20]));
+        }
+        return PicFormat::Png;
+    }
+    if (n >= 2 && d[0] == 'B' && d[1] == 'M') {
+        if (n >= 26) {
+            const uint32_t dib = Le32(&d[14]);
+            if (dib == 12) {
+                w = int64_t(Le16(&d[18]));
+                h = int64_t(Le16(&d[20]));
+            } else {
+                w = int64_t(int32_t(Le32(&d[18])));
+                h = int64_t(int32_t(Le32(&d[22])));
+                if (h < 0) h = -h;  // top-down bitmap
+            }
+        }
+        return PicFormat::Bmp;
+    }
+    if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) return PicFormat::Jpeg;
+    if (n >= 4 && std::memcmp(d.data(), "GIF8", 4) == 0) return PicFormat::OtherImage;
+    if (n >= 12 && std::memcmp(d.data(), "RIFF", 4) == 0 && std::memcmp(d.data() + 8, "WEBP", 4) == 0) {
+        return PicFormat::OtherImage;
+    }
+    if (n >= 4 && ((d[0] == 'I' && d[1] == 'I' && d[2] == 42) || (d[0] == 'M' && d[1] == 'M' && d[3] == 42))) {
+        return PicFormat::OtherImage;  // TIFF
+    }
+    return PicFormat::Unknown;
+}
+
+// Loads `path` into `out` (opaque: transparent areas are composited over `base`), already scaled down to at
+// most twice the cover size of a `win_w` x `win_h` window, so PrepareUserBackdrop's area filter stays fast.
+PictureResult LoadPicture(const fs::path& path, int win_w, int win_h, ImU32 base, uk::ImageRGBA8& out) {
+    out = uk::ImageRGBA8{};
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return PictureFail("Not found", "The file was not found.");
+    if (!fs::is_regular_file(path, ec)) return PictureFail("Not a file", "This is not a file.");
+    const uint64_t size = fs::file_size(path, ec);
+    if (ec) return PictureFail("Unreadable", "The file could not be read.");
+    if (size > kPictureMaxBytes) return PictureFail("Too large", "The file is larger than 64 MB.");
+    if (size < 8) return PictureFail("Damaged", "The file is empty or damaged.");
+
+    std::vector<uint8_t> bytes;
+    if (!ReadWholeFile(path, size, bytes)) return PictureFail("Unreadable", "The file could not be read.");
+    int64_t pw = 0, ph = 0;
+    const PicFormat fmt = SniffPicture(bytes, pw, ph);
+    if (fmt == PicFormat::Jpeg) {
+        return PictureFail("Not supported", "JPEG is not supported. Save the picture as PNG or BMP.");
+    }
+    if (fmt == PicFormat::OtherImage) return PictureFail("Not supported", "Only PNG and BMP pictures are supported.");
+    if (fmt == PicFormat::Unknown) return PictureFail("Not supported", "This is not a PNG or BMP picture.");
+    if (pw <= 0 || ph <= 0) return PictureFail("Damaged", "The picture header is damaged.");
+    if (pw > kPictureMaxSide || ph > kPictureMaxSide) {
+        return PictureFail("Too large", "The picture is larger than 8192 pixels on a side.");
+    }
+
+    SDL_IOStream* io = SDL_IOFromConstMem(bytes.data(), bytes.size());
+    SDL_Surface* surf = io ? SDL_LoadSurface_IO(io, true) : nullptr;
+    std::vector<uint8_t>().swap(bytes);  // the encoded file is no longer needed
+    if (!surf) {
+        LOGR("launcher: background picture not decoded: %s", SDL_GetError());
+        return PictureFail("Damaged", "The picture could not be decoded. It may be damaged.");
+    }
+    if (surf->format != SDL_PIXELFORMAT_ABGR8888) {
+        SDL_Surface* conv = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_ABGR8888);
+        SDL_DestroySurface(surf);
+        surf = conv;
+        if (!surf) {
+            LOGR("launcher: background picture not converted: %s", SDL_GetError());
+            return PictureFail("Damaged", "The picture could not be converted.");
+        }
+    }
+    PictureResult r;
+    r.info = std::to_string(surf->w) + " x " + std::to_string(surf->h) + (fmt == PicFormat::Png ? " PNG" : " BMP");
+
+    // Larger than twice the cover size: scale down first (bilinear), the kit's area filter does the rest.
+    const double cover = std::max(double(std::max(win_w, 1)) / double(surf->w), double(std::max(win_h, 1)) / double(surf->h));
+    if (cover < 0.5) {
+        const int tw = std::max(1, int(std::ceil(double(surf->w) * cover * 2.0)));
+        const int th = std::max(1, int(std::ceil(double(surf->h) * cover * 2.0)));
+        if (SDL_Surface* scaled = SDL_ScaleSurface(surf, tw, th, SDL_SCALEMODE_LINEAR)) {
+            SDL_DestroySurface(surf);
+            surf = scaled;
+            if (surf->format != SDL_PIXELFORMAT_ABGR8888) {
+                SDL_Surface* conv = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_ABGR8888);
+                SDL_DestroySurface(surf);
+                surf = conv;
+                if (!surf) return PictureFail("Damaged", "The picture could not be converted.");
+            }
+        }
+    }
+
+    // A packed ABGR8888 pixel is A << 24 | B << 16 | G << 8 | R, the same value as an ImageRGBA8 pixel.
+    if (SDL_MUSTLOCK(surf) && !SDL_LockSurface(surf)) {
+        SDL_DestroySurface(surf);
+        return PictureFail("Damaged", "The picture could not be read.");
+    }
+    out.w = surf->w;
+    out.h = surf->h;
+    out.px.resize(size_t(out.w) * size_t(out.h));
+    const uint32_t br = base & 0xFFu, bg = (base >> 8) & 0xFFu, bb = (base >> 16) & 0xFFu;
+    for (int y = 0; y < out.h; ++y) {
+        const auto* row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(surf->pixels) + size_t(y) * size_t(surf->pitch));
+        uint32_t* dst = out.px.data() + size_t(y) * size_t(out.w);
+        for (int x = 0; x < out.w; ++x) {
+            const uint32_t c = row[x];
+            const uint32_t a = c >> 24;
+            if (a == 255u) {
+                dst[x] = c;
+                continue;
+            }
+            const uint32_t ia = 255u - a;
+            const uint32_t rr = ((c & 0xFFu) * a + br * ia + 127u) / 255u;
+            const uint32_t gg = (((c >> 8) & 0xFFu) * a + bg * ia + 127u) / 255u;
+            const uint32_t bl = (((c >> 16) & 0xFFu) * a + bb * ia + 127u) / 255u;
+            dst[x] = rr | (gg << 8) | (bl << 16) | 0xFF000000u;
+        }
+    }
+    if (SDL_MUSTLOCK(surf)) SDL_UnlockSurface(surf);
+    SDL_DestroySurface(surf);
+    r.ok = true;
+    return r;
+}
+
 }  // namespace
 
 bool RunLauncher(void* hinstance) {
@@ -161,17 +339,6 @@ bool RunLauncher(void* hinstance) {
     ui_common::ResetGamepadNavState(true);
     uk::PadReset(ToKitPad(input::HeldOnAnyController()), true);
 
-    // One-run CLI overrides win over the saved [launcher] preferences; neither is ever written from here.
-    const launcher_prefs::Prefs& prefs = launcher_prefs::Get();
-    const launcher_cli::LayoutChoice layout =
-        opts.layout ? *opts.layout
-                    : (prefs.layout == "sidebar" ? launcher_cli::LayoutChoice::Sidebar : launcher_cli::LayoutChoice::Tabs);
-    const std::string& accent_id = !opts.accent.empty() ? opts.accent : prefs.accent;
-    const ImU32 accent = accent_id.empty() ? 0u : uk::AccentFromId(accent_id.c_str(), 0u);
-    const bool reduced_motion = opts.reduced_motion || prefs.reduced_motion;
-    const bool backdrop_on = prefs.backdrop != "none";
-    const uk::BackdropBlur blur = ToKitBlur(prefs.backdrop_blur);
-
     const bool capture_mode = !opts.capture_bmp.empty() || !opts.capture_sequence_dir.empty();
     const bool autoplay = opts.autoplay_ms > 0 && opts.capture_bmp.empty() && opts.capture_sequence_dir.empty();
 
@@ -181,6 +348,16 @@ bool RunLauncher(void* hinstance) {
     st.gpus = app::EnumerateGpuAdapters();
     st.monitors = app::EnumerateMonitors();
     st.RefreshDiscStatus();
+    // One-run CLI overrides win over the saved [launcher] preferences until the user changes that row; they
+    // are never written by themselves.
+    st.look_cli.layout = opts.layout.has_value();
+    st.look_cli.layout_sidebar = opts.layout && *opts.layout == launcher_cli::LayoutChoice::Sidebar;
+    st.look_cli.accent = !opts.accent.empty();
+    st.look_cli.accent_id = launcher_prefs::ValidAccent(opts.accent);
+    st.look_cli.reduced_motion = opts.reduced_motion;
+    const lp::Look initial_look = lp::EffectiveLook(st);
+    const launcher_cli::LayoutChoice layout =
+        initial_look.sidebar ? launcher_cli::LayoutChoice::Sidebar : launcher_cli::LayoutChoice::Tabs;
     if (opts.open_file_browser) st.browser.Open();
     lp::MaybeStartUpdateCheck();
     st.prev_upd_state = psiops::GetUpdateSnapshot().state;
@@ -195,7 +372,8 @@ bool RunLauncher(void* hinstance) {
     for (const uk::PadScriptStep& s : pad_steps) script_end = std::max(script_end, s.frame + s.hold + 2u);
     auto pad_connected = [&pad_steps] { return !pad_steps.empty() || input::GetDeviceInfo(0).connected; };
 
-    const uk::GameBrand& brand = lp::Brand(accent);
+    // Brand() returns the same static brand every call; a later accent change updates it in place.
+    const uk::GameBrand& brand = lp::Brand(0u);
     std::vector<uk::PageDesc> pages = lp::BuildPages(st);
     const uk::ShellCallbacks shell_cb = lp::BuildShellCallbacks(st);
     uk::ShellState shell;
@@ -212,7 +390,7 @@ bool RunLauncher(void* hinstance) {
 
     uk::ShellConfig cfg;
     cfg.brand = &brand;
-    cfg.layout = layout == launcher_cli::LayoutChoice::Sidebar ? uk::NavLayout::Sidebar : uk::NavLayout::TopTabs;
+    cfg.layout = initial_look.sidebar ? uk::NavLayout::Sidebar : uk::NavLayout::TopTabs;
     cfg.custom_titlebar = custom_frame;
     cfg.show_window_buttons = custom_frame;
     cfg.allow_play_when_blocked = true;
@@ -220,7 +398,7 @@ bool RunLauncher(void* hinstance) {
 
     uk::motion::Config mc;
     mc.clock = ToKitClock(clock);
-    mc.reduced = reduced_motion;
+    mc.reduced = initial_look.reduced_motion;
     uk::motion::Reset();
     uk::motion::Configure(mc);
 
@@ -257,6 +435,98 @@ bool RunLauncher(void* hinstance) {
     uint16_t idle_mask = 0;
     bool play_ignored_logged = false;
 
+    // The look currently built into the theme, the shell layout and the backdrop, and the appearance revision
+    // it was built from (LauncherState::look_rev moves on every appearance change).
+    lp::Look applied_look = initial_look;
+    uint32_t applied_rev = st.look_rev;
+    bool look_built = false;
+
+    // Bakes the backdrop for the current theme and shell layout (ComputeShellLayout -> ChromeRects -> generated,
+    // picture or plain image -> ComposeChrome -> one opaque texture). The new texture is created before the old
+    // one is destroyed; both hosts allow this from setup and from a frame callback.
+    auto bake_backdrop = [&](uk::TextureBackend& textures, ImVec2 size_px, const lp::Look& look, bool report) {
+        const int w = std::max(1, int(size_px.x)), h = std::max(1, int(size_px.y));
+        const uk::BackdropBlur blur = ToKitBlur(look.backdrop_blur);
+        const uk::ShellLayout sl = uk::ComputeShellLayout(size_px, theme, cfg);
+        uk::ChromeRect rects[4];
+        const int n = uk::ChromeRects(sl, theme, cfg, rects, 4);
+        uk::ImageRGBA8 img;
+        st.picture_error.clear();
+        st.picture_badge.clear();
+        st.picture_info.clear();
+        if (look.backdrop == "none") {
+            // Plain background: surface_base with the bars baked on, still one opaque texture.
+            img.w = w;
+            img.h = h;
+            img.px.assign(size_t(w) * size_t(h), theme.surface_base | IM_COL32_A_MASK);
+        } else if (look.backdrop == "picture" && !look.backdrop_image.empty()) {
+            PictureResult pr;
+            {
+                uk::ImageRGBA8 src;
+                pr = LoadPicture(lp::ResolvePicturePath(look.backdrop_image), w, h, theme.surface_base, src);
+                if (pr.ok) uk::PrepareUserBackdrop(src, theme, w, h, blur, img);
+            }  // the decoded picture is released here
+            if (pr.ok && !img.Empty()) {
+                st.picture_info = pr.info;
+            } else {
+                if (pr.ok) pr = PictureFail("Damaged", "The picture could not be prepared.");
+                st.picture_error = pr.reason;
+                st.picture_badge = pr.badge;
+                img = uk::ImageRGBA8{};
+                LOGR("launcher: background picture not used (%s); using the generated backdrop", pr.reason.c_str());
+            }
+            // The user just chose this picture, or a saved one failed at startup: say so in the status bar.
+            if (st.picture_feedback || (report && !st.picture_error.empty())) {
+                const std::string name = app::PathToUtf8(app::Utf8ToPath(look.backdrop_image).filename());
+                st.status_banner = st.picture_error.empty()
+                                       ? "Background picture selected: " + name
+                                       : "Background picture could not be loaded: " + st.picture_error;
+            }
+        }
+        st.picture_feedback = false;
+        if (img.Empty()) uk::GenerateBackdrop(brand, theme, w, h, blur, img);
+        uk::ComposeChrome(img, theme, rects, n);
+        uk::Texture fresh;
+        if (textures.Create(img, true, fresh)) {
+            textures.Destroy(backdrop);
+            backdrop = fresh;
+            cfg.backdrop = &backdrop;
+            cfg.chrome_baked = true;
+        } else {
+            // The old bake no longer matches the layout or theme: let the shell draw the bars live instead.
+            textures.Destroy(backdrop);
+            cfg.backdrop = nullptr;
+            cfg.chrome_baked = false;
+            LOGR("launcher: backdrop texture upload failed; drawing a plain background");
+        }
+    };
+
+    // Builds everything the look depends on. full: after a (re)setup (scale, size, fonts may all be new);
+    // otherwise a live change from the Appearance card, which rebuilds only what the change touches:
+    //   accent / reduce motion -> brand accent, theme, ImGui style (and the motion config) + backdrop bake
+    //   navigation             -> shell layout + backdrop bake (the baked bars follow the layout)
+    //   background / picture / blur -> backdrop bake only
+    auto apply_look = [&](uk::TextureBackend& textures, ImVec2 size_px, float scale, const lp::Look& look, bool full) {
+        const bool theme_change =
+            full || !look_built || look.accent != applied_look.accent || look.reduced_motion != applied_look.reduced_motion;
+        if (theme_change) {
+            const ImU32 accent = look.accent.empty() ? 0u : uk::AccentFromId(look.accent.c_str(), 0u);
+            lp::Brand(accent);  // updates `brand` in place
+            const uk::RenderTier tier = textures.IsSoftware() ? uk::RenderTier::Software : uk::RenderTier::Gpu;
+            theme = uk::BuildTheme(brand, scale, tier, uk::Density::Comfortable, look.reduced_motion);
+            uk::ApplyToImGuiStyle(theme, ImGui::GetStyle());
+            uk::SetTheme(&theme);
+        }
+        cfg.layout = look.sidebar ? uk::NavLayout::Sidebar : uk::NavLayout::TopTabs;
+        if (!full && look.reduced_motion != applied_look.reduced_motion) {
+            mc.reduced = look.reduced_motion;
+            uk::motion::Configure(mc);
+        }
+        bake_backdrop(textures, size_px, look, full && !look_built);
+        applied_look = look;
+        look_built = true;
+    };
+
     uk::host::Callbacks hcb;
     hcb.log = [](const char* message) { LOGR("%s", message); };
     hcb.setup = [&](const uk::host::SetupContext& ctx) {
@@ -266,31 +536,15 @@ bool RunLauncher(void* hinstance) {
             fonts = uk::FontSet{};
         }
         uk::SetFonts(&fonts);
-        const uk::RenderTier tier = ctx.textures.IsSoftware() ? uk::RenderTier::Software : uk::RenderTier::Gpu;
-        theme = uk::BuildTheme(brand, ctx.scale, tier, uk::Density::Comfortable, reduced_motion);
-        uk::ApplyToImGuiStyle(theme, ImGui::GetStyle());
-        uk::SetTheme(&theme);
+        // A rebuild also picks up an appearance change that has not been applied yet.
+        const lp::Look look = lp::EffectiveLook(st);
+        applied_rev = st.look_rev;
+        mc.reduced = look.reduced_motion;
         if (!ctx.first) {
             uk::motion::Reset();
             uk::motion::Configure(mc);
         }
-        if (backdrop.Valid()) ctx.textures.Destroy(backdrop);
-        cfg.backdrop = nullptr;
-        cfg.chrome_baked = false;
-        if (backdrop_on) {
-            const uk::ShellLayout sl = uk::ComputeShellLayout(ctx.size_px, theme, cfg);
-            uk::ChromeRect rects[4];
-            const int n = uk::ChromeRects(sl, theme, cfg, rects, 4);
-            uk::ImageRGBA8 img;
-            uk::GenerateBackdrop(brand, theme, int(ctx.size_px.x), int(ctx.size_px.y), blur, img);
-            uk::ComposeChrome(img, theme, rects, n);
-            if (ctx.textures.Create(img, true, backdrop)) {
-                cfg.backdrop = &backdrop;
-                cfg.chrome_baked = true;
-            } else {
-                LOGR("launcher: backdrop texture upload failed; drawing a plain background");
-            }
-        }
+        apply_look(ctx.textures, ctx.size_px, ctx.scale, look, true);
         st.ui_scale = ctx.scale;
     };
     hcb.before_new_frame = [&](ImGuiIO& io) { uk::PadSyncBackendFlag(io, pad_connected()); };
@@ -299,6 +553,12 @@ bool RunLauncher(void* hinstance) {
         st.native_window = f.native_window;
         st.ui_scale = f.scale;
         uk::motion::NewFrame(f.delta_s);
+        // An appearance change made last frame applies before anything is drawn (no style is pushed yet, and
+        // no draw list of this frame refers to the old backdrop texture).
+        if (st.look_rev != applied_rev && f.textures) {
+            applied_rev = st.look_rev;
+            apply_look(*f.textures, f.size_px, f.scale, lp::EffectiveLook(st), false);
+        }
         lp::BeginFrame(st);
 
         ImGuiIO& io = ImGui::GetIO();
@@ -325,15 +585,10 @@ bool RunLauncher(void* hinstance) {
         in.modal_blocking = st.browser.IsOpen() || mkb::IsRebinding();
         const uk::ShellResult r = uk::DrawShell(cfg, pages.data(), int(pages.size()), shell, shell_cb, in);
 
-        // In-app disc image browser: a modal on top of the shell. It draws its own scrim and panel.
-        fs::path picked_iso;
-        const bool picked = st.browser.Draw(picked_iso);
-        if (picked) {
-            app::Get().iso_path = app::PathToUtf8(picked_iso);
-            st.settings_modified = true;
-            st.RefreshDiscStatus();
-            st.status_banner = "Verified retail disc image selected: " + app::PathToUtf8(picked_iso.filename());
-        }
+        // In-app file browser (disc image or background picture): a modal on top of the shell. It draws its
+        // own scrim and panel.
+        fs::path picked_path;
+        if (st.browser.Draw(picked_path)) lp::OnBrowserPicked(st, picked_path);
 
         if (r.play) st.request_play = true;
         if (r.exit) st.request_exit = true;
@@ -365,6 +620,7 @@ bool RunLauncher(void* hinstance) {
         idle_mask = held;
         if (changed || held != 0) return true;
         if (frames_rendered < script_end) return true;
+        if (st.look_rev != applied_rev) return true;  // an appearance change waits for the next frame
         const psiops::UpdateState us = psiops::GetUpdateSnapshot().state;
         if (us == psiops::UpdateState::Checking || us == psiops::UpdateState::Downloading) return true;
         return autoplay && !st.request_play;
@@ -379,7 +635,8 @@ bool RunLauncher(void* hinstance) {
 #endif
              w, h, opts.autoplay_ms);
         LOGR("launcher: kit shell (scale %.2f, %s layout, motion %s%s)", double(scale),
-             launcher_cli::LayoutToKey(layout), launcher_cli::MotionToKey(clock), reduced_motion ? ", reduced" : "");
+             launcher_cli::LayoutToKey(layout), launcher_cli::MotionToKey(clock),
+             initial_look.reduced_motion ? ", reduced" : "");
     };
     hcb.on_captured = [&opts](const fs::path& path, int w, int h, bool ok) {
         const bool sequence = !opts.capture_sequence_dir.empty() && path == opts.capture_sequence_dir;

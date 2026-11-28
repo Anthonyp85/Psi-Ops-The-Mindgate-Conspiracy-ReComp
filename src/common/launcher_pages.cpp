@@ -19,6 +19,7 @@
 
 #include <imgui.h>
 
+#include "common/launcher_prefs.h"
 #include "common/mkb_input.h"
 #include "common/ui_common.h"
 #include "common/version.h"
@@ -52,6 +53,10 @@ namespace {
 // ---- Small helpers ------------------------------------------------------------------------------------------
 
 float Dp(float v) { return uk::T().dp(v); }
+
+// The game's own accent (fill and indicator), used when no swatch is chosen.
+constexpr ImU32 kGameAccent = IM_COL32(10, 122, 156, 255);
+constexpr ImU32 kGameAccentBright = IM_COL32(70, 217, 245, 255);
 
 std::string Printf(const char* fmt, ...) IM_FMTARGS(1);
 std::string Printf(const char* fmt, ...) {
@@ -115,6 +120,22 @@ const uk::SettingMeta kToolsRows[] = {
     {"tools.shader_cache", "Shader cache", "Clear it and rebuild everything on the next launch.",
      "shader pso pipeline aot precompile rebuild clear", false},
 };
+// Appearance card (Tools page). The picture row only exists while the background is a picture, so it is
+// not in the search table; the background row carries its keywords.
+enum AppearanceRow : int { kRowLayout = 0, kRowAccent, kRowBackdrop, kRowBlur, kRowMotion, kRowPicture };
+const uk::SettingMeta kAppearanceRows[] = {
+    {"appearance.layout", "Navigation", "Pages as tabs across the top, or in a sidebar on the left.",
+     "layout tabs sidebar rail navigation menu pages appearance", false},
+    {"appearance.accent", "Accent colour", nullptr, "accent color colour theme highlight swatch appearance", false},
+    {"appearance.backdrop", "Background", nullptr,
+     "background backdrop wallpaper picture image photo png bmp generated plain none appearance", false},
+    {"appearance.blur", "Background blur", "Softens the background so text stays easy to read.",
+     "blur background backdrop soften picture appearance", false},
+    {"appearance.reduced_motion", "Reduce motion", "Turns off sliding and fading animations.",
+     "animation motion accessibility reduce reduced appearance", false},
+    {"appearance.picture", "Picture", nullptr, "background picture image file", false},
+};
+constexpr int kAppearanceSearchRows = kRowPicture;  // every row but the picture row
 
 template <size_t N>
 constexpr int Count(const uk::SettingMeta (&)[N]) {
@@ -346,7 +367,10 @@ void DrawDiscCard(LauncherState& st) {
     uk::Badge(badge, sev);
     ImGui::SameLine(0.0f, Dp(12));
     ImGui::SetCursorPosY(y0);
-    if (uk::Button("Browse", uk::ButtonKind::Secondary, ImVec2(0, 0), uk::Icon::FolderOpen)) st.browser.Open();
+    if (uk::Button("Browse", uk::ButtonKind::Secondary, ImVec2(0, 0), uk::Icon::FolderOpen)) {
+        st.browse_purpose = BrowsePurpose::DiscImage;
+        st.browser.Open();
+    }
     ImGui::SameLine(0.0f, Dp(8));
     ImGui::SetCursorPosY(y0);  // SameLine keeps the line's first item (the badge) top
     if (uk::Button("System dialog")) {
@@ -425,6 +449,214 @@ void DrawPlayPage(LauncherState& st, uk::PageContext& ctx) {
     DrawLauncherCard(st);
 }
 
+// ---- Appearance card (Tools page) ---------------------------------------------------------------------------------
+
+// Every appearance change: saved in the preferences (written on Save / Play only), applied by the launcher
+// before the next frame, and marks the settings dirty like any other setting.
+void LookChanged(LauncherState& st) {
+    ++st.look_rev;
+    st.settings_modified = true;
+    st.status_banner.clear();  // the status bar then reads "Unsaved changes"
+}
+
+const char* const kOverrideNote = " Set by the command line for this run.";
+
+void OpenPictureBrowser(LauncherState& st) {
+    fs::path start;
+    const std::string& cur = launcher_prefs::Get().backdrop_image;
+    if (!cur.empty()) {
+        std::error_code ec;
+        const fs::path p = ResolvePicturePath(cur);
+        if (fs::is_regular_file(p, ec)) start = p.parent_path();
+        else if (fs::is_directory(p.parent_path(), ec)) start = p.parent_path();
+    }
+    st.browse_purpose = BrowsePurpose::Picture;
+    st.browser.Open(start, file_browser_ui::PictureOptions());
+}
+
+// A row of round swatch buttons: the game's accent first, then the kit's swatches. Returns the picked index
+// (0 = game default, i = swatch i - 1) or -1.
+int AccentSwatchButtons(const ImU32* colors, const char* const* names, int count, int selected, int& hot) {
+    const uk::Theme& t = uk::T();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float cell = Dp(30);
+    const float gap = Dp(6);
+    int picked = -1;
+    hot = -1;
+    ImGui::PushID("##swatches");
+    for (int i = 0; i < count; ++i) {
+        if (i > 0) ImGui::SameLine(0.0f, gap);
+        ImGui::PushID(i);
+        const ImVec2 a = ImGui::GetCursorScreenPos();
+        if (ImGui::InvisibleButton("##sw", ImVec2(cell, cell))) picked = i;
+        const bool hov = ImGui::IsItemHovered();
+        const bool foc = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
+        if (hov || foc) hot = i;
+        if (hov) ImGui::SetTooltip("%s", names[i]);
+        const ImVec2 b(a.x + cell, a.y + cell);
+        const ImVec2 c((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+        const bool sel = i == selected;
+        const float r_ring = std::round(cell * 0.5f - Dp(1));
+        if (sel || hov) {
+            const ImU32 ring = sel ? t.text_primary : t.text_tertiary;
+            uk::draw::Stroke(dl, ImVec2(c.x - r_ring, c.y - r_ring), ImVec2(c.x + r_ring, c.y + r_ring), r_ring, ring,
+                             std::max(1.0f, Dp(sel ? 2.0f : 1.0f)));
+        }
+        const float r = std::round(cell * 0.5f - Dp(5));
+        uk::draw::Fill(dl, ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), r, colors[i] | IM_COL32_A_MASK);
+        if (sel && uk::F().has_icons) {
+            const float isz = Dp(14);
+            uk::draw::IconGlyph(dl, ImVec2(std::round(c.x - isz * 0.5f), std::round(c.y - isz * 0.5f)), isz,
+                                uk::Icon::Check, uk::ContrastText(colors[i] | IM_COL32_A_MASK));
+        }
+        if (foc) uk::draw::FocusRing(dl, a, b, cell * 0.5f);
+        ImGui::PopID();
+    }
+    ImGui::PopID();
+    return picked;
+}
+
+void DrawAppearanceCard(LauncherState& st) {
+    if (!uk::BeginCard("##appearance", "Appearance")) return;
+    launcher_prefs::Prefs& prefs = launcher_prefs::Get();
+    const Look look = EffectiveLook(st);
+
+    // Navigation.
+    {
+        uk::SettingMeta row = kAppearanceRows[kRowLayout];
+        std::string desc = row.description;
+        if (st.look_cli.layout) desc += kOverrideNote;
+        row.description = desc.c_str();
+        static const char* const kLabels[2] = {"Tabs", "Sidebar"};
+        int cur = look.sidebar ? 1 : 0;
+        if (uk::SegmentedRow(row, &cur, kLabels, 2) && cur >= 0 && cur < 2) {
+            prefs.layout = cur == 1 ? "sidebar" : "tabs";
+            st.look_cli.layout = false;
+            LookChanged(st);
+        }
+    }
+
+    // Accent colour.
+    {
+        int n = 0;
+        const uk::AccentSwatch* sw = uk::AccentSwatches(&n);
+        n = std::clamp(n, 0, 15);
+        ImU32 colors[16];
+        const char* names[16];
+        colors[0] = kGameAccent;
+        names[0] = "Game default";
+        int selected = 0;
+        for (int i = 0; i < n; ++i) {
+            colors[i + 1] = sw[i].color;
+            names[i + 1] = sw[i].name;
+            if (look.accent == sw[i].id) selected = i + 1;
+        }
+        // The description names the swatch under the pointer or the focus (last frame), else the one in use.
+        static int s_hot = -1;
+        const int shown = (s_hot >= 0 && s_hot <= n) ? s_hot : selected;
+        std::string desc = names[shown];
+        desc += shown == selected ? ", in use." : ".";
+        desc += " Colours buttons, toggles and highlights.";
+        if (st.look_cli.accent) desc += kOverrideNote;
+        uk::SettingMeta row = kAppearanceRows[kRowAccent];
+        row.description = desc.c_str();
+        uk::BeginSettingRow(row);
+        const int picked = AccentSwatchButtons(colors, names, n + 1, selected, s_hot);
+        uk::EndSettingRow();
+        // Picking the colour already in use changes nothing, unless it was only set by the command line.
+        if (picked >= 0 && picked <= n && (picked != selected || st.look_cli.accent)) {
+            prefs.accent = picked == 0 ? std::string() : std::string(sw[picked - 1].id);
+            st.look_cli.accent = false;
+            LookChanged(st);
+        }
+    }
+
+    // Background.
+    const bool is_picture = look.backdrop == "picture";
+    const bool is_none = look.backdrop == "none";
+    {
+        static const char* const kLabels[3] = {"Generated", "Your picture", "None"};
+        int cur = is_picture ? 1 : (is_none ? 2 : 0);
+        uk::SettingMeta row = kAppearanceRows[kRowBackdrop];
+        row.description = cur == 1   ? "A PNG or BMP picture of your own, darkened so text stays readable."
+                          : cur == 2 ? "A plain dark background."
+                                     : "A pattern drawn from the game's colours.";
+        if (uk::SegmentedRow(row, &cur, kLabels, 3) && cur >= 0 && cur < 3) {
+            static const char* const kKeys[3] = {"procedural", "picture", "none"};
+            prefs.backdrop = kKeys[cur];
+            LookChanged(st);
+            if (cur == 1 && prefs.backdrop_image.empty()) OpenPictureBrowser(st);
+        }
+    }
+
+    // Picture (only while the background is a picture).
+    if (is_picture) {
+        std::string desc;
+        const std::string name =
+            look.backdrop_image.empty() ? std::string() : app::PathToUtf8(app::Utf8ToPath(look.backdrop_image).filename());
+        if (look.backdrop_image.empty()) {
+            desc = "No picture chosen yet. PNG or BMP, up to 8192 pixels on a side.";
+        } else if (!st.picture_error.empty()) {
+            desc = name + ": " + st.picture_error + " The generated background is shown instead.";
+        } else {
+            desc = st.picture_info.empty() ? name : name + ", " + st.picture_info + ".";
+        }
+        uk::SettingMeta row = kAppearanceRows[kRowPicture];
+        row.description = desc.c_str();
+        uk::BeginSettingRow(row);
+        uk::BeginRowControls();
+        if (!look.backdrop_image.empty()) {
+            if (!st.picture_error.empty()) {
+                uk::Badge(st.picture_badge.empty() ? "Not loaded" : st.picture_badge.c_str(), uk::Severity::Error);
+            } else {
+                uk::Badge("Shown", uk::Severity::Success);
+            }
+        }
+        if (uk::Button("Choose...##pic_choose", uk::ButtonKind::Secondary, ImVec2(0, 0), uk::Icon::FolderOpen)) {
+            OpenPictureBrowser(st);
+        }
+        ImGui::BeginDisabled(look.backdrop_image.empty());
+        if (uk::Button("Clear##pic_clear", uk::ButtonKind::Secondary)) {
+            prefs.backdrop_image.clear();
+            prefs.backdrop = "procedural";
+            LookChanged(st);
+        }
+        ImGui::EndDisabled();
+        uk::EndRowControls();
+        uk::EndSettingRow();
+    }
+
+    // Background blur.
+    {
+        static const char* const kLabels[3] = {"Strong", "Light", "Off"};
+        int cur = look.backdrop_blur == "off" ? 2 : (look.backdrop_blur == "light" ? 1 : 0);
+        uk::SettingMeta row = kAppearanceRows[kRowBlur];
+        if (is_none) row.description = "Not used by the plain background.";
+        ImGui::BeginDisabled(is_none);
+        if (uk::SegmentedRow(row, &cur, kLabels, 3) && cur >= 0 && cur < 3) {
+            static const char* const kKeys[3] = {"strong", "light", "off"};
+            prefs.backdrop_blur = kKeys[cur];
+            LookChanged(st);
+        }
+        ImGui::EndDisabled();
+    }
+
+    // Reduce motion.
+    {
+        uk::SettingMeta row = kAppearanceRows[kRowMotion];
+        std::string desc = row.description;
+        if (st.look_cli.reduced_motion) desc += kOverrideNote;
+        row.description = desc.c_str();
+        bool v = look.reduced_motion;
+        if (uk::ToggleRow(row, &v)) {
+            prefs.reduced_motion = v;
+            st.look_cli.reduced_motion = false;
+            LookChanged(st);
+        }
+    }
+    uk::EndCard();
+}
+
 // ---- Settings pages hosting the shared panels -------------------------------------------------------------------
 
 // A panel that already draws launcher-kit cards and rows (it returns a setting table) is drawn straight into
@@ -491,6 +723,7 @@ void DrawToolsPage(LauncherState& st) {
                                                  [&st] { ApplyStagedUpdate(st, st.tools_status); });
         ui_common::DrawToolsDiagnosticsPanel(st.probe, false, st.tools_status);
     });
+    DrawAppearanceCard(st);
     DrawShaderCacheCard(st, kToolsRows[0], true);
     if (!PanelUsesKit(ui_common::CheatsPanelSettings)) uk::SectionHeader("Cheats and trainer (F2)");
     HostPanel("##cheats_panel", ui_common::CheatsPanelSettings,
@@ -673,8 +906,8 @@ const uk::GameBrand& Brand(ImU32 accent_override) {
     brand.short_title = "Psi-Ops";
     brand.version_label = "v" PSIOPS_VERSION_STR;
     brand.cta_label = "Play Psi-Ops";
-    brand.accent = IM_COL32(10, 122, 156, 255);
-    brand.accent_bright = IM_COL32(70, 217, 245, 255);
+    brand.accent = kGameAccent;
+    brand.accent_bright = kGameAccentBright;
     if (accent_override != 0) {
         brand.accent = accent_override;
         brand.accent_bright = 0;  // derived from the chosen accent
@@ -683,6 +916,40 @@ const uk::GameBrand& Brand(ImU32 accent_override) {
     brand.motif = uk::BackdropMotif::Rings;
     brand.seed = 0x50534930u;
     return brand;
+}
+
+Look EffectiveLook(const LauncherState& st) {
+    const launcher_prefs::Prefs& p = launcher_prefs::Get();
+    Look l;
+    l.sidebar = st.look_cli.layout ? st.look_cli.layout_sidebar : p.layout == "sidebar";
+    l.accent = st.look_cli.accent ? st.look_cli.accent_id : launcher_prefs::ValidAccent(p.accent);
+    l.reduced_motion = st.look_cli.reduced_motion || p.reduced_motion;
+    l.backdrop = p.backdrop;
+    l.backdrop_image = p.backdrop_image;
+    l.backdrop_blur = p.backdrop_blur;
+    return l;
+}
+
+fs::path ResolvePicturePath(const std::string& utf8) {
+    if (utf8.empty()) return {};
+    fs::path p = app::Utf8ToPath(utf8);
+    if (p.is_relative()) p = (app::ExeDir() / p).lexically_normal();
+    return p;
+}
+
+void OnBrowserPicked(LauncherState& st, const fs::path& picked) {
+    if (st.browse_purpose == BrowsePurpose::Picture) {
+        launcher_prefs::Prefs& prefs = launcher_prefs::Get();
+        prefs.backdrop_image = app::PathToUtf8(picked);
+        prefs.backdrop = "picture";
+        LookChanged(st);
+        st.picture_feedback = true;  // the launcher reports the result once the picture is baked
+        return;
+    }
+    app::Get().iso_path = app::PathToUtf8(picked);
+    st.settings_modified = true;
+    st.RefreshDiscStatus();
+    st.status_banner = "Verified retail disc image selected: " + app::PathToUtf8(picked.filename());
 }
 
 std::vector<uk::PageDesc> BuildPages(LauncherState& st) {
@@ -718,6 +985,7 @@ std::vector<uk::PageDesc> BuildPages(LauncherState& st) {
     add_panel(merged[kPageControls], mkb::ControlsPanelSettings);
     add_panel(merged[kPageControls], ui_common::InGameControlsPanelSettings);
     add_panel(merged[kPageTools], ui_common::ToolsPanelSettings);
+    add_rows(merged[kPageTools], kAppearanceRows, kAppearanceSearchRows);
     add_rows(merged[kPageTools], kToolsRows, Count(kToolsRows));
     add_panel(merged[kPageTools], ui_common::CheatsPanelSettings);
     auto rows_of = [](int page) { return merged[size_t(page)].empty() ? nullptr : merged[size_t(page)].data(); };

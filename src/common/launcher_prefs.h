@@ -5,6 +5,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 namespace launcher_prefs {
 
@@ -23,8 +24,12 @@ Prefs& Get();
 // True when every field equals the default-constructed value.
 bool IsDefault(const Prefs& p);
 
-// Replaces unknown enum-like values with their defaults.
+// Replaces unknown enum-like values with their defaults, and an accent id that is not one of the kit's
+// swatches (ui_kit::AccentSwatches) with the empty game default.
 void Sanitize(Prefs& p);
+
+// Lowercased `id` when it names one of the kit's accent swatches, otherwise "" (the game's own accent).
+std::string ValidAccent(std::string_view id);
 
 // toml_table is a toml::table*. Load without a [launcher] table yields defaults.
 void Load(const void* toml_table);

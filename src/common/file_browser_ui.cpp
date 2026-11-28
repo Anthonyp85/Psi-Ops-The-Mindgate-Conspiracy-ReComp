@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // In-App Gamepad/Touch/Mouse XISO File Browser with Steam Deck microSD Quick-Jump
-// and live app::ValidateDiscImage() status badges.
+// and live app::ValidateDiscImage() status badges. OpenOptions turn the same browser into a picture picker
+// (other extensions, no disc validation, a listed file is selectable at once).
 //
 // Drawn with the launcher kit: one full-display window (no background) carries a dimming scrim and a centred
 // opaque panel with a header (title, disc-image filter, Up, current path), a quick-jump list on the left, the
@@ -49,11 +50,21 @@ std::string LowerAscii(std::string s) {
     return s;
 }
 
-bool IsIsoLikeName(const std::string& name) {
-    std::string l = LowerAscii(name);
-    if (l.size() >= 4 && l.compare(l.size() - 4, 4, ".iso") == 0) return true;
-    if (l.size() >= 5 && l.compare(l.size() - 5, 5, ".xiso") == 0) return true;
+bool EndsWithAny(const std::string& name, const std::vector<std::string>& endings) {
+    const std::string l = LowerAscii(name);
+    for (const std::string& e : endings) {
+        if (!e.empty() && l.size() >= e.size() && l.compare(l.size() - e.size(), e.size(), e) == 0) return true;
+    }
     return false;
+}
+
+// "PNG" for "photo.png": the extension in upper case, or "" when there is none.
+std::string UpperExtension(const std::string& name) {
+    const size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos || dot + 1 >= name.size()) return std::string();
+    std::string e = name.substr(dot + 1);
+    for (char& c : e) c = char(std::toupper(static_cast<unsigned char>(c)));
+    return e;
 }
 
 std::string FormatBytes(uint64_t b) {
@@ -161,6 +172,29 @@ void DrawRowState(ImDrawList* dl, ImVec2 a, ImVec2 b, bool selected, bool hovere
 
 }  // namespace
 
+OpenOptions PictureOptions() {
+    OpenOptions o;
+    o.title = "Choose a background picture";
+    o.extensions = {".png", ".bmp"};
+    o.filter_label = "Pictures only";
+    o.type_label = "Picture";
+    o.select_label = "Use picture";
+    o.empty_label = "No folders or pictures here.";
+    o.hint = "Highlight a .png or .bmp picture to use it as the launcher background.";
+    o.icon = uk::Icon::Image;
+    o.validate_disc = false;
+    return o;
+}
+
+bool FileBrowserUi::Matches(const std::string& name) const { return EndsWithAny(name, opts_.extensions); }
+
+bool FileBrowserUi::CanConfirm(int idx) const {
+    if (idx < 0 || idx >= int(entries_.size())) return false;
+    const Entry& e = entries_[size_t(idx)];
+    if (e.is_dir) return false;
+    return opts_.validate_disc ? IsVerified(idx) : Matches(e.name);
+}
+
 // ---- Quick jumps ---------------------------------------------------------------------------------------------
 
 void FileBrowserUi::RefreshQuickJumps() {
@@ -266,7 +300,12 @@ void FileBrowserUi::RefreshQuickJumps() {
 
 // ---- State ---------------------------------------------------------------------------------------------------
 
-void FileBrowserUi::Open(const fs::path& start_dir) {
+void FileBrowserUi::Open(const fs::path& start_dir, const OpenOptions& options) {
+    // The filter toggle keeps its state between visits of the same kind; a different kind starts filtered.
+    if (options.extensions != opts_.extensions || options.validate_disc != opts_.validate_disc) {
+        iso_filter_only_ = true;
+    }
+    opts_ = options;
     open_ = true;
     status_error_.clear();
     has_validation_ = false;
@@ -276,7 +315,7 @@ void FileBrowserUi::Open(const fs::path& start_dir) {
 
     std::error_code ec;
     fs::path target = start_dir;
-    if (target.empty() && !app::Get().iso_path.empty()) {
+    if (target.empty() && opts_.validate_disc && !app::Get().iso_path.empty()) {
         fs::path p = app::Utf8ToPath(app::Get().iso_path);
         if (p.is_relative()) p = (app::ExeDir() / p).lexically_normal();
         if (fs::is_regular_file(p, ec)) target = p.parent_path();
@@ -344,7 +383,7 @@ void FileBrowserUi::RefreshEntries() {
             if (is_d) {
                 dirs.push_back({it->path(), name, true, 0});
             } else if (it->is_regular_file(iec)) {
-                if (!iso_filter_only_ || IsIsoLikeName(name)) {
+                if (!iso_filter_only_ || Matches(name)) {
                     files.push_back({it->path(), name, false, it->file_size(iec)});
                 }
             }
@@ -360,6 +399,7 @@ void FileBrowserUi::RefreshEntries() {
 }
 
 void FileBrowserUi::InspectSelectedFile(const fs::path& p) {
+    if (!opts_.validate_disc) return;  // pictures are checked by the caller when they are used
     if (inspected_path_ == p && has_validation_) return;
     inspected_path_ = p;
     validation_ = app::DiscValidation{};
@@ -466,18 +506,18 @@ bool FileBrowserUi::Draw(fs::path& out_selected) {
         float tx = p0.x + padx;
         if (uk::F().has_icons) {
             const float isz = Dp(22);
-            uk::draw::IconGlyph(dl, ImVec2(tx, Snap(row1_y + (row1_h - isz) * 0.5f)), isz, uk::Icon::Disc,
+            uk::draw::IconGlyph(dl, ImVec2(tx, Snap(row1_y + (row1_h - isz) * 0.5f)), isz, opts_.icon,
                                 t.accent_bright);
             tx += isz + Dp(10);
         }
         const float close_w = Dp(t.control_height);
         const float toggle_w = Dp(40), toggle_h = Dp(22);
-        const char* filter_label = "Disc images only";
+        const char* filter_label = opts_.filter_label.c_str();
         const float filter_lw = TextW(fb, filter_label);
         const float close_x = p1.x - padx - close_w;
         const float toggle_x = close_x - Dp(16) - toggle_w;
         const float filter_x = toggle_x - Dp(10) - filter_lw;
-        Label(dl, ft, tx, LineY(row1_y, row1_h, ft), t.text_primary, "Choose your disc image",
+        Label(dl, ft, tx, LineY(row1_y, row1_h, ft), t.text_primary, opts_.title.c_str(),
               filter_x - Dp(16) - tx);
         Label(dl, fb, filter_x, LineY(row1_y, row1_h, fb), t.text_secondary, filter_label, filter_lw + 1.0f);
         ImGui::SetCursorScreenPos(ImVec2(toggle_x, Snap(row1_y + (row1_h - toggle_h) * 0.5f)));
@@ -611,7 +651,7 @@ bool FileBrowserUi::Draw(fs::path& out_selected) {
 
             if (entries_.empty()) {
                 const char* msg = !status_error_.empty() ? status_error_.c_str()
-                                  : iso_filter_only_     ? "No folders or disc images here."
+                                  : iso_filter_only_     ? opts_.empty_label.c_str()
                                                          : "This folder is empty.";
                 const ImU32 col = !status_error_.empty() ? t.bad.fg : t.text_tertiary;
                 Label(ldl, fb, origin.x + Dp(16), origin.y + Dp(12), col, msg, row_w - Dp(32));
@@ -669,6 +709,13 @@ bool FileBrowserUi::Draw(fs::path& out_selected) {
                         if (e.is_dir) {
                             // Double-click, or A / Enter on the row, opens the folder; a single click highlights.
                             if (dbl || !by_mouse) navigate_idx = i;
+                        } else if (!opts_.validate_disc) {
+                            // Picture mode: double-click, or A / Enter, on a listed picture selects it at once.
+                            if (Matches(e.name) && (dbl || !by_mouse)) {
+                                out_selected = e.path;
+                                confirmed = true;
+                                open_ = false;
+                            }
                         } else {
                             InspectSelectedFile(e.path);
                             // Double-click on a verified image, or A / Enter on an already verified one, selects it.
@@ -682,8 +729,8 @@ bool FileBrowserUi::Draw(fs::path& out_selected) {
                     const ImVec2 b(a.x + row_w, a.y + row_h);
                     row_states.push_back({a, b, i, hov, foc});
 
-                    const bool iso = !e.is_dir && IsIsoLikeName(e.name);
-                    const uk::Icon icon = e.is_dir ? uk::Icon::Folder : (iso ? uk::Icon::Disc : uk::Icon::File);
+                    const bool iso = !e.is_dir && Matches(e.name);
+                    const uk::Icon icon = e.is_dir ? uk::Icon::Folder : (iso ? opts_.icon : uk::Icon::File);
                     if (uk::F().has_icons) {
                         const float isz = Dp(20);
                         const ImU32 icol = e.is_dir ? t.accent_bright : t.text_secondary;
@@ -702,7 +749,7 @@ bool FileBrowserUi::Draw(fs::path& out_selected) {
                     }
                     Label(ldl, fb, col_name_x, LineY(a.y, row_h, fb), t.text_primary, e.name.c_str(), name_max);
                     Label(ldl, fb, col_type_x, LineY(a.y, row_h, fb), t.text_secondary,
-                          e.is_dir ? "Folder" : (iso ? "Disc image" : "File"), type_w - Dp(8));
+                          e.is_dir ? "Folder" : (iso ? opts_.type_label.c_str() : "File"), type_w - Dp(8));
                     const std::string size = e.is_dir ? std::string("--") : FormatBytes(e.size_bytes);
                     const float sw = TextW(fb, size.c_str());
                     Label(ldl, fb, col_size_r - sw, LineY(a.y, row_h, fb), t.text_tertiary, size.c_str(), sw + 1.0f);
@@ -740,12 +787,26 @@ bool FileBrowserUi::Draw(fs::path& out_selected) {
             uk::Severity sev = uk::Severity::Neutral;
             std::string msg;
             char buf[256];
+            std::string ext_badge;
             if (!sel_entry) {
-                msg = "Highlight a .xiso.iso or .iso file to check that it is the retail game disc.";
+                msg = opts_.hint;
             } else if (sel_entry->is_dir) {
                 badge = "Folder";
                 std::snprintf(buf, sizeof(buf), "Press %s to open it.", key_a);
                 msg = sel_entry->name + ". " + buf;
+            } else if (!opts_.validate_disc) {
+                // Picture mode: the file's type and size; a listed picture is selectable at once.
+                if (Matches(sel_entry->name)) {
+                    ext_badge = UpperExtension(sel_entry->name);
+                    badge = ext_badge.empty() ? opts_.type_label.c_str() : ext_badge.c_str();
+                    sev = uk::Severity::Info;
+                    std::snprintf(buf, sizeof(buf), "Press %s to use it.", key_a);
+                    msg = sel_entry->name + ", " + FormatBytes(sel_entry->size_bytes) + ". " + buf;
+                } else {
+                    badge = "Not supported";
+                    sev = uk::Severity::Warning;
+                    msg = sel_entry->name + " cannot be used here.";
+                }
             } else if (!HasResultFor(selected_idx_)) {
                 badge = "Not checked";
                 std::snprintf(buf, sizeof(buf), "Press %s to check this disc image.", key_a);
@@ -787,12 +848,12 @@ bool FileBrowserUi::Draw(fs::path& out_selected) {
         // ---- Footer: hints (left) and actions (right) -----------------------------------------------------
         {
             const bool can_open_dir = sel_entry && sel_entry->is_dir;
-            const bool can_confirm = sel_entry && !sel_entry->is_dir && IsVerified(selected_idx_);
-            const char* a_label = jump_focused   ? "Go"
-                                  : can_open_dir ? "Open"
-                                  : can_confirm  ? "Select"
-                                  : sel_entry    ? "Check"
-                                                 : "Select";
+            const bool can_confirm = sel_entry && CanConfirm(selected_idx_);
+            const char* a_label = jump_focused                        ? "Go"
+                                  : can_open_dir                      ? "Open"
+                                  : can_confirm                       ? "Select"
+                                  : (sel_entry && opts_.validate_disc) ? "Check"
+                                                                       : "Select";
             const uk::Hint hints[] = {{"A", a_label}, {"B", "Cancel"}};
             const uk::PadStyle style = pad ? uk::PadStyle::Xbox : uk::PadStyle::Keyboard;
             const ImVec2 hs = uk::HintBarSize(hints, 2, style);
@@ -800,7 +861,7 @@ bool FileBrowserUi::Draw(fs::path& out_selected) {
             uk::HintBar(hints, 2, style);
 
             const char* l_open = "Open folder";
-            const char* l_select = "Select disc image";
+            const char* l_select = opts_.select_label.c_str();
             const char* l_cancel = "Cancel";
             const float bw_open = ButtonWidth(l_open, true);
             const float bw_select = ButtonWidth(l_select, true);
@@ -831,7 +892,8 @@ bool FileBrowserUi::Draw(fs::path& out_selected) {
             if (footer_target == 2) ImGui::SetKeyboardFocusHere();
             ImGui::BeginDisabled(!can_confirm);
             // Disabled, the primary action is drawn as a secondary button so it does not read as available.
-            if (uk::Button("Select disc image##fb_select", can_confirm ? uk::ButtonKind::Primary : uk::ButtonKind::Secondary,
+            const std::string select_id = opts_.select_label + "##fb_select";
+            if (uk::Button(select_id.c_str(), can_confirm ? uk::ButtonKind::Primary : uk::ButtonKind::Secondary,
                            ImVec2(bw_select, ctl_h),
                            uk::Icon::Check) &&
                 can_confirm && !confirmed) {
