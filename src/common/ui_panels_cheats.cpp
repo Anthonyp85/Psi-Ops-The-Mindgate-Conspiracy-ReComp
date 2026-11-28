@@ -1,53 +1,103 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Shared "Cheats" panel (live status card, persistent toggles, instant actions, HUD badge option),
-// used by the Pre-Game Launcher and the in-game F1 / F2 Overlay.
+// Shared "Cheats" panel (live status, persistent toggles, instant actions, indicator option and shortcut legend),
+// drawn with launcher-kit cards and rows. Used by the pre-game launcher and the in-game F1 / F2 overlay. Every
+// change goes through the psiops::cheats queue; guest memory is only touched on the guest thread.
 
 #include "common/ui_common.h"
 #include "../game/cheats.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 #include <string>
+
+#include "ui_kit/kit.h"
 
 namespace ui_common {
 
 namespace {
 
-const char* ShortCheatToggleFallbackLabel(psiops::cheats::CheatToggle id) {
-    switch (id) {
-        case psiops::cheats::CheatToggle::GodMode: return "God Mode (Invulnerability)";
-        case psiops::cheats::CheatToggle::InfinitePsi: return "Infinite Psi Energy";
-        case psiops::cheats::CheatToggle::BottomlessClip: return "Bottomless Magazine";
-        case psiops::cheats::CheatToggle::InfiniteReserveAmmo: return "Infinite Reserve Ammo";
-        case psiops::cheats::CheatToggle::SuperPsi: return "Super Psi Power";
-        case psiops::cheats::CheatToggle::OneHitKills: return "One-Hit Kills (Hostiles Only)";
-        case psiops::cheats::CheatToggle::Count:
-        default: return "Cheat Toggle";
-    }
+namespace uk = ui_kit;
+using psiops::cheats::CheatAction;
+using psiops::cheats::CheatToggle;
+
+float Dp(float v) { return uk::T().dp(v); }
+
+// ---- Searchable rows ----------------------------------------------------------------------------------------
+
+enum CheatsRow : int {
+    kRowStatus,
+    kRowArmed,
+    kRowGodMode,  // toggles, in CheatToggle order
+    kRowInfinitePsi,
+    kRowBottomlessClip,
+    kRowInfiniteReserve,
+    kRowSuperPsi,
+    kRowOneHitKills,
+    kRowHeal,  // actions, in CheatAction order
+    kRowRefillAmmo,
+    kRowUnlockPsi,
+    kRowGiveWeapons,
+    kRowShowIndicator,
+    kRowKeyQuick,
+    kRowKeyOverlay,
+    kRowKeyTabs,
+    kCheatsRowCount
+};
+
+const uk::SettingMeta kCheatsRows[kCheatsRowCount] = {
+    {"cheats.status", "Game state", nullptr, "cheats trainer status mission level player", false},
+    {"cheats.disable_all", "Armed toggles", "Turns off every armed toggle at once.",
+     "cheats disable all off reset armed active", false},
+    {"cheats.god_mode", "God mode", "Nick takes no damage and stays at full health.",
+     "cheats invulnerable invincible health damage", false},
+    {"cheats.infinite_psi", "Infinite Psi", "Psi energy stays at 100% and never drains.",
+     "cheats psi energy mana unlimited", false},
+    {"cheats.bottomless_clip", "Bottomless clip", "Equipped and holstered magazines never run dry, so no reloading.",
+     "cheats ammo magazine reload clip unlimited", false},
+    {"cheats.infinite_reserve_ammo", "Infinite reserve ammo", "Reserve ammo for every owned weapon stays at maximum.",
+     "cheats ammo reserve unlimited", false},
+    {"cheats.super_psi", "Super Psi", "The game's own Super Psi amplifier: stronger telekinesis and pyrokinesis.",
+     "cheats psi power damage telekinesis pyrokinesis", false},
+    {"cheats.one_hit_kills", "One-hit kills",
+     "Hostile soldiers die in one hit. Bosses, mind-controlled puppets and scripted NPCs are protected.",
+     "cheats kill enemies damage instant", false},
+    {"cheats.full_heal", "Full heal and Psi", "Restores Nick's health and Psi energy to 100%.",
+     "cheats heal health psi restore", false},
+    {"cheats.refill_ammo", "Refill all ammo", "Fills magazines and reserve ammo for every owned weapon.",
+     "cheats ammo refill", false},
+    {"cheats.unlock_psi", "Unlock all Psi powers",
+     "Grants telekinesis, remote view, mind drain, pyrokinesis, mind control and aura view in this mission.",
+     "cheats psi powers unlock abilities", false},
+    {"cheats.give_weapons", "Give all weapons", "Grants the full arsenal and fills every magazine and reserve.",
+     "cheats weapons arsenal guns ammo", false},
+    {"cheats.show_indicator", "Show cheats indicator",
+     "A small CHEATS ACTIVE (N) pill in the bottom-left corner while cheats are armed.",
+     "cheats hud badge indicator pill overlay", false},
+    {"cheats.key_quick", "Quick cheats", "Opens the cheats tab in game.", "cheats shortcut key f2 hotkey", false},
+    {"cheats.key_overlay", "Settings overlay", "Opens the in-game settings.",
+     "overlay shortcut key f1 back l3 hotkey", false},
+    {"cheats.key_tabs", "Switch tabs", "Moves between the overlay tabs.", "overlay tabs shoulder lb rb", false},
+};
+
+// Live readouts, only drawn during a mission; not worth a search entry.
+const uk::SettingMeta kVitalsRow = {"cheats.vitals", "Health and Psi", nullptr, nullptr, false};
+const uk::SettingMeta kAmmoRow = {"cheats.ammo", "Ammo", "Active magazine + reserve pool, and weapons owned.", nullptr,
+                                  false};
+
+const uk::SettingMeta& ToggleMeta(CheatToggle id) {
+    const int i = int(id);
+    return kCheatsRows[kRowGodMode + std::clamp(i, 0, int(psiops::cheats::kCheatToggleCount) - 1)];
 }
 
-const char* ShortCheatToggleSubtitle(psiops::cheats::CheatToggle id) {
-    switch (id) {
-        case psiops::cheats::CheatToggle::GodMode:
-            return "Zero damage taken; Nick stays at 100% Max Health";
-        case psiops::cheats::CheatToggle::InfinitePsi:
-            return "Psi energy stays at 100% and never drains";
-        case psiops::cheats::CheatToggle::BottomlessClip:
-            return "Active & holstered weapon magazines never deplete";
-        case psiops::cheats::CheatToggle::InfiniteReserveAmmo:
-            return "Reserve ammo pools stay at max capacity";
-        case psiops::cheats::CheatToggle::SuperPsi:
-            return "Amplified Psi power damage & telekinetic force";
-        case psiops::cheats::CheatToggle::OneHitKills:
-            return "Hostile minions die in one hit (bosses & NPCs safe)";
-        case psiops::cheats::CheatToggle::Count:
-        default:
-            return "";
-    }
+const uk::SettingMeta& ActionMeta(CheatAction id) {
+    const int i = int(id);
+    return kCheatsRows[kRowHeal + std::clamp(i, 0, int(psiops::cheats::kCheatActionCount) - 1)];
 }
 
-const psiops::cheats::CheatActionInfo* FindCheatActionInfo(psiops::cheats::CheatAction action) {
+const psiops::cheats::CheatActionInfo* FindCheatActionInfo(CheatAction action) {
     const auto& infos = psiops::cheats::GetActionInfos();
     const size_t idx = static_cast<size_t>(action);
     if (idx < infos.size() && infos[idx].id == action) return &infos[idx];
@@ -57,285 +107,202 @@ const psiops::cheats::CheatActionInfo* FindCheatActionInfo(psiops::cheats::Cheat
     return nullptr;
 }
 
-void DrawCheatActionButton(psiops::cheats::CheatAction action, const char* fallback_label, float s, bool can_run,
-                           std::string* out_status) {
-    const psiops::cheats::CheatActionInfo* info = FindCheatActionInfo(action);
-    const char* label = (info && info->label && *info->label) ? info->label : fallback_label;
-    ImGui::PushID(static_cast<int>(action));
-    if (ImGui::Button(label, ImVec2(-1.0f, std::round(30.0f * s)))) {
-        psiops::cheats::EnqueueAction(action);
-        if (out_status) {
-            *out_status = std::string("Queued cheat action: ") + label;
+// Row control: right-aligned secondary text, clipped with an ellipsis so it never leaves the control column.
+void ValueText(const char* text) {
+    const uk::Theme& t = uk::T();
+    ImFont* f = uk::FontBody();
+    const float cap = Dp(240);
+    const float tw = f->CalcTextSizeA(f->FontSize, FLT_MAX, 0.0f, text).x;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    uk::draw::TextEllipsis(ImGui::GetWindowDrawList(), f, f->FontSize, ImVec2(std::round(p.x), std::round(p.y)),
+                           uk::MulAlpha(t.text_secondary, ImGui::GetStyle().Alpha), text, cap);
+    ImGui::Dummy(ImVec2(std::min(std::ceil(tw), cap), f->FontSize));
+}
+
+// Key caps with short separators ("or", "+", "/") between them, all on one vertically centred line.
+// parts alternate: key, separator, key, separator, key ...
+void KeySequence(std::initializer_list<const char*> parts) {
+    const float y0 = ImGui::GetCursorPosY();
+    ImFont* fc = uk::FontCaption();
+    float cap_h = fc->FontSize;
+    int i = 0;
+    for (const char* part : parts) {
+        if (i > 0) ImGui::SameLine(0.0f, Dp(5));
+        if (i % 2 == 0) {
+            ImGui::SetCursorPosY(y0);
+            uk::KeyCap(part);
+            cap_h = ImGui::GetItemRectSize().y;
+        } else {
+            ImGui::SetCursorPosY(y0 + std::max(0.0f, std::round((cap_h - fc->FontSize) * 0.5f)));
+            uk::TextCaption(part);
         }
+        ++i;
     }
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        if (ImGui::BeginTooltip()) {
-            ImGui::PushTextWrapPos(420.0f * s);
-            if (info && info->description && *info->description) {
-                ImGui::TextUnformatted(info->description);
-            } else {
-                ImGui::TextUnformatted(label);
-            }
-            if (!can_run) {
-                ImGui::Spacing();
-                ImGui::TextColored(ImVec4(0.98f, 0.78f, 0.30f, 1.0f),
-                                   "Requires an active gameplay mission with Nick Scryer alive.");
-            }
-            ImGui::PopTextWrapPos();
-            ImGui::EndTooltip();
-        }
-    }
-    ImGui::PopID();
 }
 
 }  // namespace
 
 void DrawCheatsPanel(float ui_scale, bool& dirty, std::string* out_status) {
-    const float s = std::clamp(ui_scale, 1.0f, 2.5f);
+    (void)ui_scale;  // sizes follow the kit theme's scale
     UpdateUiPrefs& ui_prefs = GetUpdatePrefs();
     const psiops::cheats::CheatRuntimeStatus st = psiops::cheats::GetRuntimeStatus();
     const bool replay_locked = st.replay_active;
     const bool has_active_cheats = !replay_locked && st.active_toggle_count > 0;
     const bool can_run_actions = !replay_locked && st.in_level && st.player_alive;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * s, 5.0f * s));
-
-    // 1. Live Status Header Card
-    ImVec4 card_bg(0.082f, 0.112f, 0.155f, 0.96f);
-    ImVec4 card_border(0.24f, 0.56f, 0.72f, 0.84f);
-    ImU32 accent_bar = IM_COL32(72, 206, 238, 230);
-    ImU32 accent_glow = IM_COL32(72, 206, 238, 46);
-    if (replay_locked) {
-        card_bg = ImVec4(0.145f, 0.090f, 0.096f, 0.96f);
-        card_border = ImVec4(0.78f, 0.30f, 0.30f, 0.88f);
-        accent_bar = IM_COL32(224, 82, 82, 235);
-        accent_glow = IM_COL32(224, 82, 82, 48);
-    } else if (has_active_cheats) {
-        card_bg = ImVec4(0.118f, 0.104f, 0.082f, 0.97f);
-        card_border = ImVec4(0.94f, 0.68f, 0.22f, 0.92f);
-        accent_bar = IM_COL32(246, 184, 58, 240);
-        accent_glow = IM_COL32(246, 184, 58, 54);
-    } else if (st.in_level) {
-        card_bg = ImVec4(0.076f, 0.132f, 0.138f, 0.96f);
-        card_border = ImVec4(0.30f, 0.74f, 0.58f, 0.86f);
-        accent_bar = IM_COL32(84, 218, 152, 230);
-        accent_glow = IM_COL32(84, 218, 152, 46);
-    }
-
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, card_bg);
-    ImGui::PushStyleColor(ImGuiCol_Border, card_border);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, std::max(1.5f, std::round(1.5f * s)));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f * s);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(11.0f * s, 6.5f * s));
-
-    constexpr ImGuiChildFlags kStatusFlags =
-        ImGuiChildFlags_Border | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_NavFlattened;
-    if (ImGui::BeginChild("##PsiOpsCheatStatusCard", ImVec2(0.0f, 0.0f), kStatusFlags)) {
-        ImGui::AlignTextToFramePadding();
+    // 1. Live status
+    uk::SectionHeader("Cheats", "F2 opens them in game");
+    if (uk::BeginCard("##cheats_status")) {
+        const char* badge = "No mission";
+        uk::Severity sev = uk::Severity::Neutral;
+        std::string desc;
         if (replay_locked) {
-            ImGui::TextColored(ImVec4(0.96f, 0.44f, 0.42f, 1.0f),
-                               "Deterministic Replay / Autotest Active - All cheats & actions are suppressed.");
+            badge = "Replay lock";
+            sev = uk::Severity::Error;
+            desc = "A deterministic replay or autotest is running: every cheat and action is suppressed.";
         } else if (st.in_level) {
             if (!st.player_alive) {
-                ImGui::TextColored(ImVec4(0.96f, 0.38f, 0.38f, 1.0f), "[PLAYER DOWN]");
+                badge = "Player down";
+                sev = uk::Severity::Error;
             } else if (st.mind_controlling) {
-                ImGui::TextColored(ImVec4(0.68f, 0.56f, 1.00f, 1.0f), "[MIND CONTROL]");
+                badge = "Mind control";
+                sev = uk::Severity::Info;
             } else {
-                ImGui::TextColored(ImVec4(0.45f, 0.94f, 0.62f, 1.0f), "[IN LEVEL]");
+                badge = "In mission";
+                sev = uk::Severity::Success;
             }
-            ImGui::SameLine(0.0f, 8.0f * s);
-            ImGui::Text("HP: %.0f/%.0f  |  Psi: %.0f/%.0f  |  Ammo: %d/%d (+%d/%d)  |  Weapons: %u",
-                        st.health, st.max_health, st.psi, st.max_psi, st.clip_ammo, st.max_clip_ammo,
-                        st.reserve_ammo, st.max_reserve_ammo, st.owned_weapon_count);
-            if (ImGui::IsItemHovered()) {
-                if (ImGui::BeginTooltip()) {
-                    ImGui::Text("Active Magazine: %d / %d  |  Reserve Pool: %d / %d  |  Owned Weapons: %u  |  Armed Toggles: %u",
-                                st.clip_ammo, st.max_clip_ammo, st.reserve_ammo, st.max_reserve_ammo,
-                                st.owned_weapon_count, st.active_toggle_count);
-                    ImGui::EndTooltip();
-                }
-            }
+            desc = "Toggles apply live; instant actions need Nick alive.";
         } else {
-            ImGui::TextColored(
-                ImVec4(0.96f, 0.80f, 0.34f, 1.0f),
-                "Load into a mission or training room for instant loadout/Psi actions - persistent toggles can be armed anytime.");
+            desc = "Load a mission or the training room for instant actions. Toggles can be armed any time.";
+        }
+        uk::SettingMeta status_row = kCheatsRows[kRowStatus];
+        status_row.description = desc.c_str();
+        uk::BeginSettingRow(status_row);
+        uk::Badge(badge, sev);
+        uk::EndSettingRow();
+        if (replay_locked && uk::T().density == uk::Density::Compact) uk::TextWrappedSecondary(desc.c_str());
+
+        if (st.in_level && !replay_locked) {
+            char vit[96];
+            std::snprintf(vit, sizeof(vit), "HP %.0f / %.0f   Psi %.0f / %.0f", double(st.health),
+                          double(st.max_health), double(st.psi), double(st.max_psi));
+            uk::BeginSettingRow(kVitalsRow);
+            ValueText(vit);
+            uk::EndSettingRow();
+
+            char ammo[96];
+            std::snprintf(ammo, sizeof(ammo), "%d / %d + %d / %d, %u weapons", int(st.clip_ammo),
+                          int(st.max_clip_ammo), int(st.reserve_ammo), int(st.max_reserve_ammo),
+                          unsigned(st.owned_weapon_count));
+            uk::BeginSettingRow(kAmmoRow);
+            ValueText(ammo);
+            uk::EndSettingRow();
         }
 
+        uk::BeginSettingRow(kCheatsRows[kRowArmed]);
         if (has_active_cheats) {
-            char dis_vis[48];
-            std::snprintf(dis_vis, sizeof(dis_vis), "Disable All Cheats (%u)", st.active_toggle_count);
-            std::string dis_id = std::string(dis_vis) + "##DisableAllCheatsBtn";
-            const float dis_w = ImGui::CalcTextSize(dis_vis).x + ImGui::GetStyle().FramePadding.x * 2.0f + 10.0f * s;
-            ImGui::SameLine();
-            const float avail_x = ImGui::GetContentRegionAvail().x;
-            if (avail_x >= dis_w + 8.0f * s) {
-                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail_x - dis_w);
-            } else {
-                ImGui::NewLine();
-            }
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.58f, 0.16f, 0.18f, 0.98f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.76f, 0.22f, 0.24f, 1.00f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.88f, 0.26f, 0.28f, 1.00f));
-            if (ImGui::Button(dis_id.c_str(), ImVec2(dis_w, 0.0f))) {
+            char dis[64];
+            std::snprintf(dis, sizeof(dis), "Disable all (%u)###DisableAllCheatsBtn", unsigned(st.active_toggle_count));
+            if (uk::Button(dis, uk::ButtonKind::Danger, ImVec2(0, 0), uk::Icon::Close)) {
                 psiops::cheats::DisableAllCheats();
                 dirty = true;
                 if (out_status) *out_status = "Disabled all active persistent cheats.";
             }
-            ImGui::PopStyleColor(3);
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Turn off all armed persistent psychic & combat cheat toggles immediately.");
-            }
+        } else {
+            uk::Badge(replay_locked ? "Suppressed" : "None armed", uk::Severity::Neutral);
         }
-
-        if (!replay_locked && !st.last_action_feedback.empty()) {
-            const std::string clean_fb = SanitizeUiText(st.last_action_feedback, true, 118);
-            const ImVec4 fb_col = st.last_action_is_warning ? ImVec4(0.98f, 0.78f, 0.30f, 1.0f)
-                                                            : ImVec4(0.48f, 0.95f, 0.62f, 1.0f);
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(fb_col, "> %s", clean_fb.c_str());
-
-            const char* clr_txt = "Dismiss";
-            const float clr_w = ImGui::CalcTextSize(clr_txt).x + ImGui::GetStyle().FramePadding.x * 2.0f + 6.0f * s;
-            ImGui::SameLine();
-            const float clr_avail = ImGui::GetContentRegionAvail().x;
-            if (clr_avail >= clr_w + 8.0f * s) {
-                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + clr_avail - clr_w);
-            }
-            if (ImGui::SmallButton("Dismiss##ClearCheatFeedback")) {
-                psiops::cheats::ClearActionFeedback();
-            }
-        }
-    }
-    ImGui::EndChild();
-
-    const ImVec2 c_min = ImGui::GetItemRectMin();
-    const ImVec2 c_max = ImGui::GetItemRectMax();
-    if (c_max.x > c_min.x + 8.0f && c_max.y > c_min.y + 8.0f) {
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRect(ImVec2(c_min.x + 1.0f, c_min.y + 1.0f), ImVec2(c_max.x - 1.0f, c_max.y - 1.0f), accent_glow,
-                    6.0f * s, 0, std::max(1.0f, s));
-        dl->AddRectFilled(ImVec2(c_min.x + 1.0f, c_min.y + 3.0f * s),
-                          ImVec2(c_min.x + std::max(3.5f, std::round(3.5f * s)), c_max.y - 3.0f * s), accent_bar,
-                          2.0f * s);
+        uk::EndSettingRow();
+        uk::EndCard();
     }
 
-    ImGui::PopStyleVar(3);
-    ImGui::PopStyleColor(2);
+    if (!replay_locked && !st.last_action_feedback.empty()) {
+        const std::string clean_fb = SanitizeUiText(st.last_action_feedback, true, 118);
+        bool dismissed = false;
+        uk::InfoBar("##cheat_feedback", st.last_action_is_warning ? uk::Severity::Warning : uk::Severity::Success,
+                    nullptr, clean_fb.c_str(), nullptr, 0, &dismissed);
+        if (dismissed) psiops::cheats::ClearActionFeedback();
+    }
 
-    // 2. Persistent Psychic & Combat Toggles (2-Column Grid)
-    ImGui::Spacing();
-    ImGui::TextColored(ImVec4(0.32f, 0.86f, 0.96f, 1.0f), "Psychic & Combat Toggles");
-    ImGui::SameLine();
-    ImGui::TextDisabled("(Saved in settings.toml; arm anytime)");
-
-    if (replay_locked) ImGui::BeginDisabled(true);
-    const auto& toggle_infos = psiops::cheats::GetToggleInfos();
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f * s, 2.5f * s));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(7.0f * s, 3.5f * s));
-    if (ImGui::BeginTable("##PsiOpsCheatTogglesGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
-        for (size_t i = 0; i < toggle_infos.size(); ++i) {
-            ImGui::TableNextColumn();
-            const psiops::cheats::CheatToggleInfo& info = toggle_infos[i];
-            const char* lbl = (info.label && *info.label) ? info.label : ShortCheatToggleFallbackLabel(info.id);
+    // 2. Persistent toggles
+    uk::SectionHeader("Toggles", "Saved in settings.toml; arm any time");
+    if (uk::BeginCard("##cheats_toggles")) {
+        if (replay_locked) ImGui::BeginDisabled(true);
+        for (const psiops::cheats::CheatToggleInfo& info : psiops::cheats::GetToggleInfos()) {
+            const uk::SettingMeta& meta = ToggleMeta(info.id);
             bool armed = !replay_locked && psiops::cheats::GetToggle(info.id);
-            const bool style_pushed = armed;
-            ImGui::PushID(static_cast<int>(i));
-            if (style_pushed) {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.00f, 0.90f, 0.62f, 1.0f));
-                ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.28f, 0.20f, 0.08f, 0.98f));
+            const bool effective = armed && st.in_level && psiops::cheats::IsToggleEffective(info.id);
+            bool changed = false;
+            if (effective) {
+                // Armed and active in the current mission: say so next to the switch.
+                uk::BeginSettingRow(meta);
+                const float y0 = ImGui::GetCursorPosY();
+                ImGui::SetCursorPosY(y0 + Dp(1));
+                uk::Badge("Active", uk::Severity::Success);
+                ImGui::SameLine(0.0f, Dp(10));
+                ImGui::SetCursorPosY(y0);
+                changed = uk::Toggle("##toggle", &armed);
+                uk::EndSettingRow();
+            } else {
+                changed = uk::ToggleRow(meta, &armed);
             }
-            if (ImGui::Checkbox(lbl, &armed)) {
+            if (changed) {
                 psiops::cheats::SetToggle(info.id, armed);
                 dirty = true;
             }
-            if (style_pushed) {
-                ImGui::PopStyleColor(2);
-            }
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                if (ImGui::BeginTooltip()) {
-                    ImGui::PushTextWrapPos(420.0f * s);
-                    if (info.description && *info.description) {
-                        ImGui::TextUnformatted(info.description);
-                    } else {
-                        ImGui::TextUnformatted(ShortCheatToggleSubtitle(info.id));
-                    }
-                    if (armed && st.in_level && psiops::cheats::IsToggleEffective(info.id)) {
-                        ImGui::Spacing();
-                        ImGui::TextColored(ImVec4(0.45f, 0.94f, 0.62f, 1.0f), "Status: Active in current mission");
-                    }
-                    ImGui::PopTextWrapPos();
-                    ImGui::EndTooltip();
+        }
+        if (replay_locked) ImGui::EndDisabled();
+        uk::EndCard();
+    }
+
+    // 3. Instant actions (queued; the guest thread runs them)
+    const char* actions_note = can_run_actions ? "Ready"
+                               : replay_locked ? "Suppressed during replays and autotests"
+                                               : "Need an active mission with Nick alive";
+    uk::SectionHeader("Instant actions", actions_note);
+    if (uk::BeginCard("##cheats_actions")) {
+        if (!can_run_actions) ImGui::BeginDisabled(true);
+        constexpr CheatAction kActions[] = {CheatAction::FullHealAndPsi, CheatAction::RefillAllAmmo,
+                                            CheatAction::UnlockAllPsiPowers, CheatAction::GiveAllWeaponsAndAmmo};
+        for (CheatAction action : kActions) {
+            const uk::SettingMeta& meta = ActionMeta(action);
+            uk::BeginSettingRow(meta);
+            if (uk::Button("Run", uk::ButtonKind::Secondary, ImVec2(0, 0), uk::Icon::Lightning)) {
+                psiops::cheats::EnqueueAction(action);
+                if (out_status) {
+                    const psiops::cheats::CheatActionInfo* info = FindCheatActionInfo(action);
+                    const char* label = (info && info->label && *info->label) ? info->label : meta.label;
+                    *out_status = std::string("Queued cheat action: ") + label;
                 }
             }
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * s, 1.0f * s));
-            ImGui::TextDisabled("  %s", ShortCheatToggleSubtitle(info.id));
-            ImGui::PopStyleVar();
-            ImGui::PopID();
+            uk::EndSettingRow();
         }
-        ImGui::EndTable();
-    }
-    ImGui::PopStyleVar(2);
-    if (replay_locked) ImGui::EndDisabled();
-
-    // 3. Instant Arsenal & Psi Power Actions (2x2 Grid)
-    ImGui::Separator();
-    ImGui::TextColored(ImVec4(0.32f, 0.86f, 0.96f, 1.0f), "Instant Arsenal & Psi Power Actions");
-    ImGui::SameLine();
-    if (can_run_actions) {
-        ImGui::TextColored(ImVec4(0.45f, 0.94f, 0.62f, 1.0f), "(Ready)");
-    } else {
-        ImGui::TextDisabled("(Requires active mission & live Nick Scryer)");
+        if (!can_run_actions) ImGui::EndDisabled();
+        uk::EndCard();
     }
 
-    if (!can_run_actions) ImGui::BeginDisabled(true);
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(5.0f * s, 3.0f * s));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(7.0f * s, 4.0f * s));
-    if (ImGui::BeginTable("##PsiOpsCheatActionsGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
-        ImGui::TableNextColumn();
-        DrawCheatActionButton(psiops::cheats::CheatAction::FullHealAndPsi, "Full Heal & Max Psi", s, can_run_actions,
-                              out_status);
-        ImGui::TableNextColumn();
-        DrawCheatActionButton(psiops::cheats::CheatAction::RefillAllAmmo, "Refill All Weapon Ammo", s, can_run_actions,
-                              out_status);
-        ImGui::TableNextColumn();
-        DrawCheatActionButton(psiops::cheats::CheatAction::UnlockAllPsiPowers, "Unlock All 6 Psi Powers", s,
-                              can_run_actions, out_status);
-        ImGui::TableNextColumn();
-        DrawCheatActionButton(psiops::cheats::CheatAction::GiveAllWeaponsAndAmmo, "Give All Weapons & Max Ammo", s,
-                              can_run_actions, out_status);
-        ImGui::EndTable();
+    // 4. Indicator and shortcut legend
+    // The legend rows hold no focusable control, so the toggle goes last: gamepad focus on it scrolls the whole
+    // card into view.
+    if (uk::BeginCard("##cheats_hud", "Shortcuts and indicator")) {
+        uk::BeginSettingRow(kCheatsRows[kRowKeyQuick]);
+        KeySequence({"F2"});
+        uk::EndSettingRow();
+        uk::BeginSettingRow(kCheatsRows[kRowKeyOverlay]);
+        KeySequence({"F1", "or", "Back", "+", "L3"});
+        uk::EndSettingRow();
+        uk::BeginSettingRow(kCheatsRows[kRowKeyTabs]);
+        KeySequence({"LB", "/", "RB"});
+        uk::EndSettingRow();
+        if (uk::ToggleRow(kCheatsRows[kRowShowIndicator], &ui_prefs.show_cheats_hud)) {
+            dirty = true;
+        }
+        uk::EndCard();
     }
-    ImGui::PopStyleVar(2);
-    if (!can_run_actions) ImGui::EndDisabled();
-
-    // 4. Subtle HUD Badge Option & Shortcut Legend
-    ImGui::Separator();
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(7.0f * s, 3.5f * s));
-    if (ImGui::Checkbox("Show Active Cheats Badge on HUD##CheatsHudToggle", &ui_prefs.show_cheats_hud)) {
-        dirty = true;
-    }
-    ImGui::PopStyleVar();
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Displays a subtle 'CHEATS ACTIVE (N)' pill in the bottom-left corner while cheats are armed.");
-    }
-
-    const char* legend = "F2: Quick Cheats  |  F1 / BACK+L3: Overlay  |  LB/RB: Switch Tabs";
-    const float leg_w = ImGui::CalcTextSize(legend).x;
-    ImGui::SameLine();
-    const float leg_avail = ImGui::GetContentRegionAvail().x;
-    if (leg_avail >= leg_w + 10.0f * s) {
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + leg_avail - leg_w);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%s", legend);
-    }
-
-    ImGui::PopStyleVar();
 }
 
-// No launcher-kit rows yet: the launcher wraps this panel in a card and search skips it.
 const ui_kit::SettingMeta* CheatsPanelSettings(int* count) {
-    if (count) *count = 0;
-    return nullptr;
+    if (count) *count = kCheatsRowCount;
+    return kCheatsRows;
 }
 
 }  // namespace ui_common
