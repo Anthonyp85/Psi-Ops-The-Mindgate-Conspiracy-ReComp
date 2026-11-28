@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// [launcher] settings.toml persistence for launcher layout, accent, motion and backdrop preferences.
+// Omitted from the document while all values are default, so an untouched launcher writes nothing new.
+
+#include "common/launcher_prefs.h"
+
+#include <string_view>
+#include <utility>
+
+#include <toml++/toml.hpp>
+
+namespace launcher_prefs {
+
+namespace {
+
+Prefs g_prefs{};
+
+constexpr const char* kTable = "launcher";
+
+std::string LowerAscii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+// Returns the lowercased value when it is one of `allowed`, otherwise the fallback.
+template <size_t N>
+std::string OneOf(std::string_view raw, const char* const (&allowed)[N], const char* fallback) {
+    const std::string s = LowerAscii(raw);
+    for (const char* a : allowed) {
+        if (s == a) return s;
+    }
+    return fallback;
+}
+
+constexpr const char* kLayouts[] = {"sidebar", "tabs"};
+constexpr const char* kBackdrops[] = {"procedural", "picture", "none"};
+constexpr const char* kBlurs[] = {"strong", "light", "off"};
+
+}  // namespace
+
+Prefs& Get() { return g_prefs; }
+
+void Sanitize(Prefs& p) {
+    const Prefs d{};
+    p.layout = OneOf(p.layout, kLayouts, d.layout.c_str());
+    p.backdrop = OneOf(p.backdrop, kBackdrops, d.backdrop.c_str());
+    p.backdrop_blur = OneOf(p.backdrop_blur, kBlurs, d.backdrop_blur.c_str());
+}
+
+bool IsDefault(const Prefs& p) {
+    const Prefs d{};
+    return p.layout == d.layout && p.accent == d.accent && p.reduced_motion == d.reduced_motion &&
+           p.backdrop == d.backdrop && p.backdrop_image == d.backdrop_image && p.backdrop_blur == d.backdrop_blur;
+}
+
+void Load(const void* toml_table) {
+    Prefs p{};
+    if (toml_table != nullptr) {
+        const auto& root = *static_cast<const toml::table*>(toml_table);
+        if (const auto* tbl = root[kTable].as_table()) {
+            if (auto v = (*tbl)["layout"].value<std::string>()) p.layout = *v;
+            if (auto v = (*tbl)["accent"].value<std::string>()) p.accent = *v;
+            if (auto v = (*tbl)["reduced_motion"].value<bool>()) p.reduced_motion = *v;
+            if (auto v = (*tbl)["backdrop"].value<std::string>()) p.backdrop = *v;
+            if (auto v = (*tbl)["backdrop_image"].value<std::string>()) p.backdrop_image = *v;
+            if (auto v = (*tbl)["backdrop_blur"].value<std::string>()) p.backdrop_blur = *v;
+        }
+    }
+    Sanitize(p);
+    g_prefs = std::move(p);
+}
+
+void Save(void* toml_table) {
+    if (toml_table == nullptr) return;
+    auto& root = *static_cast<toml::table*>(toml_table);
+    Prefs p = g_prefs;
+    Sanitize(p);
+    if (IsDefault(p)) {
+        // Omit [launcher] while everything is default, and drop a stale table on a round-trip back to default.
+        root.erase(kTable);
+        return;
+    }
+    const Prefs d{};
+    toml::table tbl;
+    if (p.layout != d.layout) tbl.insert("layout", p.layout);
+    if (p.accent != d.accent) tbl.insert("accent", p.accent);
+    if (p.reduced_motion != d.reduced_motion) tbl.insert("reduced_motion", p.reduced_motion);
+    if (p.backdrop != d.backdrop) tbl.insert("backdrop", p.backdrop);
+    if (p.backdrop_image != d.backdrop_image) tbl.insert("backdrop_image", p.backdrop_image);
+    if (p.backdrop_blur != d.backdrop_blur) tbl.insert("backdrop_blur", p.backdrop_blur);
+    root.insert_or_assign(kTable, std::move(tbl));
+}
+
+}  // namespace launcher_prefs

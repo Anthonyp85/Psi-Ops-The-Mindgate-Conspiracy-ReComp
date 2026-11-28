@@ -254,22 +254,14 @@ def check_validate_iso_and_shortcut(
     return res
 
 
-def check_launcher_and_browser(
+def _capture_launcher_tabs_and_browser(
+    res: CheckResult,
     platform: str,
     exe_path: Path,
-    iso_path: Path,
-    out_dir: Path,
+    cap_dir: Path,
     wsl_distro: str,
-    dry_run: bool,
-) -> CheckResult:
-    res = CheckResult(name=f"{platform}_launcher_6tabs_and_browser")
-    cap_dir = out_dir / f"{platform}_launcher"
-    cap_dir.mkdir(parents=True, exist_ok=True)
-    if dry_run:
-        res.passed = True
-        res.details = {"dry_run": True, "tabs": [t[1] for t in LAUNCHER_TABS]}
-        return res
-
+) -> None:
+    """Six --launcher-tab captures + zero-write assertion + --open-file-browser capture (no ISO needed)."""
     # 1. Verify ZERO settings.toml writes on unconfigured Exit
     clean_settings = cap_dir / "unconfigured_settings.toml"
     if clean_settings.exists():
@@ -334,6 +326,53 @@ def check_launcher_and_browser(
         res.details["file_browser"] = asdict(cp_fb)
         if not cp_fb.passed:
             res.errors.append(f"In-App File Browser PNG check failed: {cp_fb.reason}")
+
+
+def check_launcher_tabs_only(
+    platform: str,
+    exe_path: Path,
+    out_dir: Path,
+    wsl_distro: str,
+    dry_run: bool,
+) -> CheckResult:
+    """Launcher-only subset of check_launcher_and_browser: works against a headers-only build, no ISO."""
+    res = CheckResult(name=f"{platform}_launcher_6tabs_and_browser_only")
+    # The game runs with cwd = exe dir, so relative --out-dir / --*-exe paths must be made absolute first.
+    exe_path = exe_path.resolve()
+    out_dir = out_dir.resolve()
+    cap_dir = out_dir / f"{platform}_launcher"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    if dry_run:
+        res.passed = True
+        res.details = {"dry_run": True, "tabs": [t[1] for t in LAUNCHER_TABS]}
+        return res
+    if not exe_path.is_file():
+        res.errors.append(f"Executable not found: {exe_path}")
+        return res
+
+    _capture_launcher_tabs_and_browser(res, platform, exe_path, cap_dir, wsl_distro)
+    res.passed = len(res.errors) == 0
+    return res
+
+
+def check_launcher_and_browser(
+    platform: str,
+    exe_path: Path,
+    iso_path: Path,
+    out_dir: Path,
+    wsl_distro: str,
+    dry_run: bool,
+) -> CheckResult:
+    res = CheckResult(name=f"{platform}_launcher_6tabs_and_browser")
+    cap_dir = out_dir / f"{platform}_launcher"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    if dry_run:
+        res.passed = True
+        res.details = {"dry_run": True, "tabs": [t[1] for t in LAUNCHER_TABS]}
+        return res
+
+    # 1-2. Six launcher tabs, ZERO settings.toml writes, In-App XISO File Browser
+    _capture_launcher_tabs_and_browser(res, platform, exe_path, cap_dir, wsl_distro)
 
     # 3. Capture live F1 Overlay + HUD over 3D gameplay
     ov_bmp = cap_dir / "f1_overlay_hud.bmp"
@@ -801,13 +840,19 @@ def main() -> int:
     parser.add_argument("--skip-unpacked-compile", action="store_true")
     parser.add_argument("--only-steamdeck-installer", action="store_true")
     parser.add_argument("--only-launcher-autoplay", action="store_true")
+    parser.add_argument(
+        "--only-launcher-tabs",
+        action="store_true",
+        help="Only the six --launcher-tab captures, the --open-file-browser capture and the zero-write check "
+        "(no ISO needed; works with a headers-only build via --win-exe / --linux-exe).",
+    )
     parser.add_argument("--use-existing-win-settings", action="store_true")
     parser.add_argument("--expect-dlss", action="store_true")
     parser.add_argument("--win-zip", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    if not args.iso.is_file():
+    if not args.only_launcher_tabs and not args.iso.is_file():
         print(f"ERROR: XISO not found: {args.iso}", file=sys.stderr)
         return 2
 
@@ -822,6 +867,11 @@ def main() -> int:
 
     if args.only_steamdeck_installer:
         checks.append(check_steamdeck_installer_roundtrip(repo_root, args.out_dir, wsl_distro))
+    elif args.only_launcher_tabs:
+        if "win64" in platforms:
+            checks.append(check_launcher_tabs_only("win64", args.win_exe, args.out_dir, wsl_distro, args.dry_run))
+        if "linux" in platforms:
+            checks.append(check_launcher_tabs_only("linux", args.linux_exe, args.out_dir, wsl_distro, args.dry_run))
     elif args.only_launcher_autoplay:
         if "win64" in platforms:
             checks.append(

@@ -3,6 +3,7 @@
 
 #include "app/app.h"
 #include "common/input_recorder.h"
+#include "common/launcher_prefs.h"
 #include "common/launcher_ui.h"
 #include "common/mkb_input.h"
 #include "common/settings_ui.h"
@@ -616,6 +617,7 @@ void OnPsiOpsLoadSettings(const void* toml_table) {
     LoadGuestGameOptions(toml_table);
     psiops::cheats::LoadSettings(toml_table);
     psiops::ui_aspect::LoadSettings(toml_table);
+    launcher_prefs::Load(toml_table);
 }
 
 void OnPsiOpsSaveSettings(void* toml_table) {
@@ -624,6 +626,7 @@ void OnPsiOpsSaveSettings(void* toml_table) {
     SaveGuestGameOptions(toml_table);
     psiops::cheats::SaveSettings(toml_table);
     psiops::ui_aspect::SaveSettings(toml_table);
+    launcher_prefs::Save(toml_table);
 }
 
 void OnPsiOpsShutdown() {
