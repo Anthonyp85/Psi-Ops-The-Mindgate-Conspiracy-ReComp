@@ -337,7 +337,15 @@ void DrawAdapterCard(const std::vector<app::GpuAdapterInfo>& gpus, bool in_game,
                           caps.vendor_id, caps.device_id, (unsigned long long)(caps.dedicated_vram >> 20));
             uk::SettingMeta row = kActiveGpuRow;
             row.description = desc;
-            ValueRow(row, caps.adapter_name.c_str(), desc);
+            if (uk::T().density == uk::Density::Compact) {
+                // Compact rows hide the description: keep the VRAM next to the name (the IDs stay in the tooltip).
+                char value[224];
+                std::snprintf(value, sizeof(value), "%s, %llu MB VRAM", caps.adapter_name.c_str(),
+                              (unsigned long long)(caps.dedicated_vram >> 20));
+                ValueRow(row, value, desc);
+            } else {
+                ValueRow(row, caps.adapter_name.c_str(), desc);
+            }
         }
     }
     uk::EndCard();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Shared Mindgate/Psi-Ops ImGui theme, font loader, BMP writer, gamepad nav helper, UTF-8 / CLI / Gamescope
-// helpers and update prefs. The live-synced Settings panels live in ui_panels_*.cpp.
+// Shared BMP writer, gamepad nav helper, UTF-8 / CLI / Gamescope helpers and update prefs. The live-synced
+// Settings panels live in ui_panels_*.cpp.
 
 #include "common/ui_common.h"
 
@@ -35,94 +35,6 @@ namespace {
 namespace fs = std::filesystem;
 
 }  // namespace
-
-void ApplyMindgateTheme(float dpi_scale) {
-    ImGuiStyle& st = ImGui::GetStyle();
-    st = ImGuiStyle();
-    ImGui::StyleColorsDark(&st);
-
-    st.WindowRounding = 8.0f;
-    st.ChildRounding = 6.0f;
-    st.FrameRounding = 5.0f;
-    st.PopupRounding = 6.0f;
-    st.ScrollbarRounding = 6.0f;
-    st.GrabRounding = 5.0f;
-    st.TabRounding = 6.0f;
-    st.WindowBorderSize = 1.0f;
-    st.FrameBorderSize = 1.0f;
-    st.WindowPadding = ImVec2(14.0f, 12.0f);
-    st.FramePadding = ImVec2(10.0f, 6.0f);
-    st.ItemSpacing = ImVec2(10.0f, 8.0f);
-    st.ScrollbarSize = 14.0f;
-
-    ImVec4* c = st.Colors;
-    c[ImGuiCol_Text] = ImVec4(0.92f, 0.95f, 0.98f, 1.00f);
-    c[ImGuiCol_TextDisabled] = ImVec4(0.55f, 0.62f, 0.70f, 1.00f);
-    c[ImGuiCol_WindowBg] = ImVec4(0.055f, 0.075f, 0.105f, 0.97f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.080f, 0.108f, 0.150f, 0.95f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.070f, 0.095f, 0.135f, 0.98f);
-    c[ImGuiCol_Border] = ImVec4(0.16f, 0.27f, 0.38f, 0.85f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.10f, 0.14f, 0.20f, 1.00f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.14f, 0.22f, 0.30f, 1.00f);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.17f, 0.30f, 0.42f, 1.00f);
-    c[ImGuiCol_TitleBg] = ImVec4(0.05f, 0.07f, 0.10f, 1.00f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.08f, 0.14f, 0.21f, 1.00f);
-    c[ImGuiCol_CheckMark] = ImVec4(0.24f, 0.85f, 0.96f, 1.00f);
-    c[ImGuiCol_SliderGrab] = ImVec4(0.20f, 0.76f, 0.88f, 1.00f);
-    c[ImGuiCol_SliderGrabActive] = ImVec4(0.32f, 0.90f, 1.00f, 1.00f);
-    c[ImGuiCol_Button] = ImVec4(0.12f, 0.22f, 0.33f, 1.00f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.17f, 0.36f, 0.50f, 1.00f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.20f, 0.52f, 0.66f, 1.00f);
-    c[ImGuiCol_Header] = ImVec4(0.14f, 0.26f, 0.38f, 0.90f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.18f, 0.38f, 0.52f, 0.95f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.22f, 0.50f, 0.66f, 1.00f);
-    c[ImGuiCol_Separator] = ImVec4(0.18f, 0.30f, 0.42f, 0.80f);
-    c[ImGuiCol_Tab] = ImVec4(0.09f, 0.14f, 0.21f, 1.00f);
-    c[ImGuiCol_TabHovered] = ImVec4(0.16f, 0.36f, 0.50f, 1.00f);
-    c[ImGuiCol_TabSelected] = ImVec4(0.15f, 0.44f, 0.58f, 1.00f);
-    c[ImGuiCol_TableHeaderBg] = ImVec4(0.10f, 0.16f, 0.24f, 1.00f);
-    c[ImGuiCol_TableRowBg] = ImVec4(0.07f, 0.10f, 0.14f, 0.50f);
-    c[ImGuiCol_TableRowBgAlt] = ImVec4(0.09f, 0.13f, 0.18f, 0.65f);
-    c[ImGuiCol_NavHighlight] = ImVec4(0.28f, 0.88f, 0.98f, 1.00f);
-
-    float sc = std::clamp(dpi_scale, 0.85f, 2.5f);
-    st.ScaleAllSizes(sc);
-}
-
-void LoadUiFont(ImGuiIO& io, float dpi_scale) {
-    float sc = std::clamp(dpi_scale, 0.85f, 2.5f);
-    float px = std::round(16.0f * sc);
-    std::error_code ec;
-    // Safe to call again on DPI change: rebuild the atlas from scratch (callers invalidate the backend's font
-    // texture before and recreate it after).
-    io.Fonts->Clear();
-
-#ifdef _WIN32
-    static const char* const kFonts[] = {
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf",
-    };
-#else
-    static const char* const kFonts[] = {
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-    };
-#endif
-
-    for (const char* fpath : kFonts) {
-        if (fs::is_regular_file(fpath, ec)) {
-            ImFontConfig cfg;
-            cfg.OversampleH = 2;
-            cfg.OversampleV = 2;
-            if (io.Fonts->AddFontFromFileTTF(fpath, px, &cfg)) return;
-        }
-    }
-    ImFontConfig cfg;
-    cfg.SizePixels = px;
-    io.Fonts->AddFontDefault(&cfg);
-}
 
 bool WriteBmp32File(const fs::path& path, uint32_t width, uint32_t height, const uint8_t* pixels, uint32_t row_pitch,
                     bool is_rgba, bool top_down) {

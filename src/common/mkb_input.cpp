@@ -2787,6 +2787,9 @@ const uk::SettingMeta kControlsRows[kControlsRowCount] = {
 };
 
 const char* const kInputModeLabels[3] = {"Auto", "Mouse & keyboard", "Controller"};
+// Compact density (in-game overlay) puts the segments in the control column, where "Mouse & keyboard" does not
+// fit a third of it; the short form keeps all three labels whole.
+const char* const kInputModeLabelsCompact[3] = {"Auto", "Mouse & KB", "Controller"};
 
 float KitDp(float v) { return uk::T().dp(v); }
 
@@ -2862,7 +2865,9 @@ void DrawControlsSettingsPanel(bool auto_save, bool* out_dirty) {
 
     if (uk::BeginCard("##controls_input", "Input device")) {
         int mode_idx = std::clamp(int(st.cfg.input_mode), 0, 2);
-        if (uk::SegmentedRow(kControlsRows[kRowInputMode], &mode_idx, kInputModeLabels, 3)) {
+        const bool compact = uk::T().density == uk::Density::Compact;
+        if (uk::SegmentedRow(kControlsRows[kRowInputMode], &mode_idx,
+                             compact ? kInputModeLabelsCompact : kInputModeLabels, 3)) {
             st.cfg.input_mode = InputMode(mode_idx);
             if (st.cfg.input_mode == InputMode::Mkb) st.active_device.store(ActiveDevice::Mkb, std::memory_order_relaxed);
             else if (st.cfg.input_mode == InputMode::Controller) {
