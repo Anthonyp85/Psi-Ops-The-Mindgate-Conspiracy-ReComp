@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// [launcher] settings.toml persistence for launcher layout, accent, motion and backdrop preferences.
+// [launcher] settings.toml persistence for launcher layout, accent, motion, backdrop and window placement.
 // Omitted from the document while all values are default, so an untouched launcher writes nothing new.
 
 #include "common/launcher_prefs.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <string_view>
 #include <utility>
 
@@ -62,12 +64,26 @@ void Sanitize(Prefs& p) {
     p.accent = ValidAccent(p.accent);
     p.backdrop = OneOf(p.backdrop, kBackdrops, d.backdrop.c_str());
     p.backdrop_blur = OneOf(p.backdrop_blur, kBlurs, d.backdrop_blur.c_str());
+    // Same limits as --launcher-size; a size outside them means "not saved".
+    if (p.window_width < 640 || p.window_width > 7680 || p.window_height < 400 || p.window_height > 4320) {
+        p.window_width = p.window_height = 0;
+    }
+    constexpr int kMaxCoord = 100000;
+    if (!p.window_has_pos || p.window_width == 0 || p.window_x < -kMaxCoord || p.window_x > kMaxCoord ||
+        p.window_y < -kMaxCoord || p.window_y > kMaxCoord) {
+        p.window_has_pos = false;
+        p.window_x = p.window_y = 0;
+    }
+    if (p.window_width == 0) p.window_maximized = false;
 }
 
 bool IsDefault(const Prefs& p) {
     const Prefs d{};
     return p.layout == d.layout && p.accent == d.accent && p.reduced_motion == d.reduced_motion &&
-           p.backdrop == d.backdrop && p.backdrop_image == d.backdrop_image && p.backdrop_blur == d.backdrop_blur;
+           p.backdrop == d.backdrop && p.backdrop_image == d.backdrop_image && p.backdrop_blur == d.backdrop_blur &&
+           p.window_width == d.window_width && p.window_height == d.window_height &&
+           p.window_has_pos == d.window_has_pos && p.window_x == d.window_x && p.window_y == d.window_y &&
+           p.window_maximized == d.window_maximized;
 }
 
 void Load(const void* toml_table) {
@@ -81,6 +97,16 @@ void Load(const void* toml_table) {
             if (auto v = (*tbl)["backdrop"].value<std::string>()) p.backdrop = *v;
             if (auto v = (*tbl)["backdrop_image"].value<std::string>()) p.backdrop_image = *v;
             if (auto v = (*tbl)["backdrop_blur"].value<std::string>()) p.backdrop_blur = *v;
+            if (auto v = (*tbl)["window_width"].value<int64_t>()) p.window_width = int(std::clamp<int64_t>(*v, 0, 1 << 20));
+            if (auto v = (*tbl)["window_height"].value<int64_t>()) p.window_height = int(std::clamp<int64_t>(*v, 0, 1 << 20));
+            const auto wx = (*tbl)["window_x"].value<int64_t>();
+            const auto wy = (*tbl)["window_y"].value<int64_t>();
+            if (wx && wy) {
+                p.window_has_pos = true;
+                p.window_x = int(std::clamp<int64_t>(*wx, -(1 << 20), 1 << 20));
+                p.window_y = int(std::clamp<int64_t>(*wy, -(1 << 20), 1 << 20));
+            }
+            if (auto v = (*tbl)["window_maximized"].value<bool>()) p.window_maximized = *v;
         }
     }
     Sanitize(p);
@@ -105,6 +131,15 @@ void Save(void* toml_table) {
     if (p.backdrop != d.backdrop) tbl.insert("backdrop", p.backdrop);
     if (p.backdrop_image != d.backdrop_image) tbl.insert("backdrop_image", p.backdrop_image);
     if (p.backdrop_blur != d.backdrop_blur) tbl.insert("backdrop_blur", p.backdrop_blur);
+    if (p.window_width > 0 && p.window_height > 0) {
+        tbl.insert("window_width", int64_t(p.window_width));
+        tbl.insert("window_height", int64_t(p.window_height));
+        if (p.window_has_pos) {
+            tbl.insert("window_x", int64_t(p.window_x));
+            tbl.insert("window_y", int64_t(p.window_y));
+        }
+        if (p.window_maximized) tbl.insert("window_maximized", true);
+    }
     root.insert_or_assign(kTable, std::move(tbl));
 }
 

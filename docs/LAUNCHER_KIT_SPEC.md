@@ -1029,7 +1029,11 @@ Hosts render a frame after any OS input or window event, while a mouse button is
 is active, while `motion::AnyActive()` is true and while `host::Callbacks::needs_frame()` returns true;
 they keep rendering for 3 frames after the last such activity, and for up to 0.6 s while an item is hovered
 or holds visible focus (Dear ImGui shows a tooltip only after its delay has passed in rendered frames), then
-sleep until the next event. Unless `host::Config::always_render` (or a capture) is set. Widgets that animate without a tween (spinner,
+sleep until the next event. Unless `host::Config::always_render` (or a capture) is set. A host that relies on
+its present call for pacing MUST also cap the frame rate itself: on Windows the present does not wait for
+the display for about a second after the window is shown, nor while the window is covered or the display is
+asleep, and a loop that still has a reason to draw would spin (the Windows host allows 1.5 times the
+monitor's refresh rate, then sleeps). Widgets that animate without a tween (spinner,
 indeterminate progress) call `motion::RequestFrames`. Gamepad input and background work (update checks,
 media validation) do not wake the loop by themselves: the game reports them through `needs_frame`.
 
@@ -1265,7 +1269,8 @@ the renderer stopped working after the window was shown and the loop ended early
 display coordinates, the space the shell lays out in. They are equal except where the framebuffer is denser
 than the window (a high-density compositor on Linux): textures are baked at `size_px`, and rects computed in
 display coordinates are scaled by `size_px / display_size` first.
-`Frame::maximized` reports a maximized window. `WindowRequest` returns `quit`, `minimize`, `toggle_maximize`,
+`Frame::maximized` reports a maximized window and `Frame::placement` where it is (11.2).
+`WindowRequest` returns `quit`, `minimize`, `toggle_maximize`,
 `drag_rect` and `no_drag_rects` (copied from `ShellResult`,
 in Dear ImGui display coordinates; the host converts them to native units).
 
@@ -1513,12 +1518,29 @@ returns to its default. The launcher's own table is `[launcher]` (`src/common/la
 | `backdrop` | `procedural`, `picture`, `none` | `procedural` | |
 | `backdrop_image` | UTF-8 host path | empty | convert with the game's UTF-8 path helpers, never through narrow-codepage strings |
 | `backdrop_blur` | `strong`, `light`, `off` | `strong` | |
+| `window_width`, `window_height` | client size in dp at host scale 1 (640..7680 x 400..4320) | not set | where the window was at the last save; written together |
+| `window_x`, `window_y` | screen coordinates | not set | only with a size, and only where the window system reports positions |
+| `window_maximized` | bool | false | only with a size |
 
 Enum values are compared case-insensitively and unknown values are replaced by defaults on load and save
 (`Sanitize`). `Save` writes only the keys that differ from the default and erases the table when
 `IsDefault` holds. A game MAY expose layout, accent, reduced motion, the backdrop (generated, picture or
 none) and its blur in an Appearance section (3.2); changes there are ordinary user changes: they set the
 dirty state, take effect on the next frame (9.5) and are written by Save or Play.
+
+Window placement. The host reports the window's normal (not maximized) position and client size and its
+maximized state in `host::Frame::placement` (`host::WindowPlacement`); a game that wants the window to
+reopen where the user left it copies that into its preferences and passes it back in
+`host::Config::placement`. The host uses the size, opens maximized when asked, and uses the position only
+when the top strip of the window would lie on a connected screen (otherwise it opens centred). Rules for
+the reference launcher:
+
+- Only a placement the user changed in this run is recorded (the placement the window opened with is the
+  baseline). Not during captures, automated runs, with `--launcher-size`, or for a fixed borderless window.
+- A changed placement is not a dirty state: it shows no Save chip. It is written by the next save: the Save
+  chip, or Play, which saves when either a setting or the placement changed.
+- Exit and closing the window never write it (11.1 holds).
+- A window snapped to a screen edge is recorded as its snapped rectangle, so it reopens in the same place.
 
 One-run look overrides (`--launcher-layout`, `--launcher-accent`, `--launcher-reduced-motion`) apply for
 the run and are never written. When the user changes the overridden row, the override is dropped and the
@@ -1531,7 +1553,8 @@ new value is stored. An unknown accent id falls back to the game's default accen
 | game settings changed on any page | search text, quick-find cursor |
 | launcher preferences (11.2) | open or closed Advanced sections |
 | "skip launcher next time" | active page, scroll positions |
-| dismissed update notice (an explicit user choice) | window position and size |
+| dismissed update notice (an explicit user choice) | |
+| window position, size and maximized state the user changed (11.2), with the next save | |
 | | one-run overrides from the command line (`--launcher-layout`, `--launcher-accent`, `--launcher-scale`, `--launcher-reduced-motion`, `--launcher-tab`) |
 | | anything changed by autoplay, capture, scripted input or tests |
 
@@ -1776,9 +1799,9 @@ pointers), because the kit's theme, font, motion and pad state belong to one ImG
 1. Text outside Latin-1 (plus the few embedded punctuation marks) renders as "?"; widening the embedded
    range is a generator change.
 2. No touch drag-to-scroll in the content column; Dear ImGui has none built in.
-3. The window size and position are not remembered between runs; `--launcher-size` and
-   `--launcher-maximized` set them for one run. The Windows 11 snap-layout flyout does not appear over the
-   client-drawn maximize button (edge snapping and Win + arrow keys work).
+3. The window placement is remembered only when settings are saved (11.2), so moving the window and then
+   choosing Exit does not keep it. The Windows 11 snap-layout flyout does not appear over the client-drawn
+   maximize button (edge snapping and Win + arrow keys work).
 4. On the Software tier, stroke corners on pills (chips, key caps, focus rings) look stepped at scale 1.
 5. Gold-family fills give amber procedural backdrops, because the backdrop takes its glow hues from
    `GameBrand::accent`; a second glow colour per brand would fix it.

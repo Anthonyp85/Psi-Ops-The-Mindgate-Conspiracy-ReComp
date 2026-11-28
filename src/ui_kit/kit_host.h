@@ -27,6 +27,17 @@
 
 namespace ui_kit::host {
 
+// Where a resizable window is. Hosts report it in Frame::placement every frame; a game that wants the window
+// to reopen where the user left it stores that value and passes it back in Config::placement.
+struct WindowPlacement {
+    bool valid = false;         // the fields below are meaningful
+    bool has_position = false;  // x / y are known (some window systems do not tell a window where it is)
+    int x = 0, y = 0;           // top-left corner of the window while not maximized, in screen coordinates
+    int width_dp = 0;           // client size while not maximized, in dp at scale 1 (like Config::width_dp)
+    int height_dp = 0;
+    bool maximized = false;
+};
+
 struct Config {
     std::string title_utf8;
     std::string window_class = "UiKitLauncherWnd";  // Windows only
@@ -46,6 +57,10 @@ struct Config {
     int min_width_dp = 960;
     int min_height_dp = 600;
     bool start_maximized = false;  // only with `resizable`
+    // Reopen a resizable window as it was (a Frame::placement saved earlier). The size replaces width_dp /
+    // height_dp, `maximized` adds to start_maximized, and the position is used only when it still lies on a
+    // connected screen; otherwise the window opens centred as usual.
+    WindowPlacement placement;
 
     float clear_rgb[3] = {0.045f, 0.062f, 0.090f};
 
@@ -93,6 +108,7 @@ struct Frame {
     TextureBackend* textures = nullptr;
     void* native_window = nullptr;  // HWND or SDL_Window*
     bool maximized = false;         // the window is maximized (for the title bar's maximize / restore button)
+    WindowPlacement placement;      // current placement; while maximized or minimized, the last normal one
 };
 
 // What the UI asks of the window this frame.

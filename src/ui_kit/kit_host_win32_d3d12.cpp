@@ -64,6 +64,24 @@ constexpr uint32_t kPerfWindow = 120;
 // drawn (and resized) meanwhile.
 constexpr UINT_PTR kSizeMoveTimerId = 0x5A1;
 constexpr UINT kSizeMoveTimerMs = 15;
+// Pacing fallback (see RenderFrame): frames may run at up to this multiple of the display's refresh rate
+// before the loop sleeps, with this many frames of burst allowance.
+constexpr double kPaceRateFactor = 1.5;
+constexpr double kPaceBurstFrames = 2.0;
+constexpr uint32_t kRefreshQueryFrames = 240;  // how often the refresh rate of the window's monitor is re-read
+
+// Refresh period of the monitor the window is on, in milliseconds (60 Hz when it cannot be read).
+double MonitorRefreshMs(HWND hwnd) {
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (hwnd && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi) &&
+        EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
+        return 1000.0 / double(dm.dmDisplayFrequency);
+    }
+    return 1000.0 / 60.0;
+}
 // How long the loop keeps rendering after the last input while an item is hovered or focused: longer than
 // Dear ImGui's tooltip delays (0.30 s for the pointer, 0.40 s for keyboard / gamepad focus).
 constexpr double kTooltipSettleS = 0.6;
@@ -186,6 +204,7 @@ private:
     void Rebuild();
     void RenderFrame();
     void SizeMoveTick();
+    void UpdatePlacement();
     void ReportPerf(bool final_report);
     void ShutdownD3D();
     void DestroyHostWindow();
@@ -216,6 +235,11 @@ private:
     bool loop_running_ = false;    // between the first and the last iteration of the frame loop
     bool in_frame_ = false;        // inside RenderFrame (no nested frame from a timer message)
     bool in_size_move_ = false;    // between WM_ENTERSIZEMOVE and WM_EXITSIZEMOVE
+    double refresh_ms_ = 1000.0 / 60.0;  // refresh period of the window's monitor (pacing fallback)
+    double pace_budget_ = kPaceBurstFrames;  // frames the loop may still draw before it has to sleep
+    Clock::time_point t_pace_{};             // when the budget was last topped up
+    LONG frame_w_ = 0, frame_h_ = 0;  // system frame around the client area (zero with the custom frame)
+    WindowPlacement placement_;       // last placement seen while neither maximized nor minimized
     WindowRequest last_request_;   // drag rects of the last rendered frame, for WM_NCHITTEST
 
     ComPtr<ID3D12Device> dev_;
@@ -551,8 +575,12 @@ bool Host::CreateWindowAndFrame() {
         frame_w = (fr.right - fr.left) - 100;
         frame_h = (fr.bottom - fr.top) - 100;
     }
-    LONG cw = std::max<LONG>(1, LONG(std::lround(float(std::max(cfg_.width_dp, 1)) * scale_)));
-    LONG ch = std::max<LONG>(1, LONG(std::lround(float(std::max(cfg_.height_dp, 1)) * scale_)));
+    // A saved placement replaces the default size (and below, the position) of a resizable window.
+    const bool restore = cfg_.resizable && cfg_.placement.valid;
+    const int want_w_dp = (restore && cfg_.placement.width_dp > 0) ? cfg_.placement.width_dp : cfg_.width_dp;
+    const int want_h_dp = (restore && cfg_.placement.height_dp > 0) ? cfg_.placement.height_dp : cfg_.height_dp;
+    LONG cw = std::max<LONG>(1, LONG(std::lround(float(std::max(want_w_dp, 1)) * scale_)));
+    LONG ch = std::max<LONG>(1, LONG(std::lround(float(std::max(want_h_dp, 1)) * scale_)));
     const LONG max_cw = std::max<LONG>(1, work_w - frame_w);
     const LONG max_ch = std::max<LONG>(1, work_h - frame_h);
     if (cw > max_cw || ch > max_ch) {
@@ -571,6 +599,19 @@ bool Host::CreateWindowAndFrame() {
     if (!hwnd_) {
         Log("kit host: CreateWindowExW failed (error %lu)", GetLastError());
         return false;
+    }
+    frame_w_ = frame_w;
+    frame_h_ = frame_h;
+    if (restore && cfg_.placement.has_position) {
+        // Only where the title bar would still be reachable: the middle of the window's top strip must lie on
+        // a connected monitor. Moving onto a monitor with another DPI resizes the window through WM_DPICHANGED.
+        const POINT grab{cfg_.placement.x + ww / 2, cfg_.placement.y + std::max<LONG>(8, LONG(std::lround(16.0f * scale_)))};
+        if (MonitorFromPoint(grab, MONITOR_DEFAULTTONULL) != nullptr) {
+            SetWindowPos(hwnd_, nullptr, cfg_.placement.x, cfg_.placement.y, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            Log("kit host: saved window position is off screen; opening centred");
+        }
     }
 
     if (cfg_.custom_frame) {
@@ -789,6 +830,19 @@ void Host::Rebuild() {
     if (scale_changed || !in_size_move_) Log("kit host: rebuild -> scale %.2f, %ux%u", double(scale_), width_, height_);
 }
 
+// Records where the window is while it is neither maximized nor minimized (the "normal" placement).
+void Host::UpdatePlacement() {
+    if (!hwnd_ || IsZoomed(hwnd_) || IsIconic(hwnd_) || scale_ <= 0.0f) return;
+    RECT wr{}, cr{};
+    if (!GetWindowRect(hwnd_, &wr) || !GetClientRect(hwnd_, &cr)) return;
+    placement_.valid = true;
+    placement_.has_position = true;
+    placement_.x = int(wr.left);
+    placement_.y = int(wr.top);
+    placement_.width_dp = int(std::lround(float(cr.right - cr.left) / scale_));
+    placement_.height_dp = int(std::lround(float(cr.bottom - cr.top) / scale_));
+}
+
 // One step of the drag-time timer: adopt a new size or scale and draw, exactly as the frame loop would.
 void Host::SizeMoveTick() {
     if (!loop_running_ || in_frame_ || quit_ || !hwnd_ || IsIconic(hwnd_)) return;
@@ -837,6 +891,9 @@ void Host::RenderFrame() {
     f.textures = &textures_;
     f.native_window = hwnd_;
     f.maximized = IsZoomed(hwnd_) != FALSE;
+    UpdatePlacement();
+    f.placement = placement_;
+    f.placement.maximized = f.maximized;
     t_last_frame_ = now;
 
     const Clock::time_point t_build = Clock::now();
@@ -912,6 +969,22 @@ void Host::RenderFrame() {
     }
     WaitGpu();
     const Clock::time_point t_done = Clock::now();
+
+    // Pacing fallback. Present normally waits for the display, and then this does nothing. It does not wait
+    // during the first second or so after the window is shown, nor while the window is fully covered, the
+    // display is asleep or the session is locked; a loop that still has a reason to draw (an animation, a
+    // running update check) would then spin at around a thousand frames a second. So the frame rate is capped
+    // at kPaceRateFactor times the refresh rate of the window's monitor: each frame spends one unit of a
+    // budget that refills with time, and the loop sleeps when it is overdrawn. Captures run unpaced on purpose.
+    if (!capture_mode_ && !device_lost_) {
+        if (frames_rendered_ % kRefreshQueryFrames == 0) refresh_ms_ = MonitorRefreshMs(hwnd_);
+        const Clock::time_point t_now = Clock::now();
+        const double per_ms = kPaceRateFactor / refresh_ms_;  // budget gained per millisecond
+        if (frames_rendered_ > 0) pace_budget_ = std::min(kPaceBurstFrames, pace_budget_ + Ms(t_now - t_pace_) * per_ms);
+        t_pace_ = t_now;
+        pace_budget_ -= 1.0;
+        if (pace_budget_ < 0.0) Sleep(DWORD(std::ceil(-pace_budget_ / per_ms)));
+    }
 
     ++frames_rendered_;
     perf_build_ms_ += Ms(t_record - t_build);
@@ -1034,7 +1107,10 @@ RunResult Host::Run(bool* closed_by_os) {
     }
 
     // A maximized start resizes the window here; the first loop iteration then rebuilds for the new size.
-    ShowWindow(hwnd_, (cfg_.resizable && cfg_.start_maximized) ? SW_SHOWMAXIMIZED : SW_SHOW);
+    UpdatePlacement();  // the normal placement is known even when the window opens maximized
+    const bool open_maximized =
+        cfg_.resizable && (cfg_.start_maximized || (cfg_.placement.valid && cfg_.placement.maximized));
+    ShowWindow(hwnd_, open_maximized ? SW_SHOWMAXIMIZED : SW_SHOW);
     UpdateWindow(hwnd_);
     t_open_ = Clock::now();
     t_last_frame_ = t_open_;

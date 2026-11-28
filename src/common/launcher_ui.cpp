@@ -448,6 +448,22 @@ bool RunLauncher(void* hinstance) {
     hc.min_width_dp = std::min(hc.width_dp, kMinWindowWDp);
     hc.min_height_dp = std::min(hc.height_dp, kMinWindowHDp);
     hc.start_maximized = opts.maximized;
+    // The window reopens where it was when settings were last saved, and its placement is tracked for the next
+    // save. Not for captures, automated runs, an explicit --launcher-size or a fixed (borderless) window.
+    const bool track_window = hc.resizable && !capture_mode && !autoplay && opts.window_w_dp == 0;
+    if (track_window) {
+        const launcher_prefs::Prefs& wp = launcher_prefs::Get();
+        if (wp.window_width > 0 && wp.window_height > 0) {
+            hc.placement.valid = true;
+            hc.placement.width_dp = std::max(wp.window_width, hc.min_width_dp);
+            hc.placement.height_dp = std::max(wp.window_height, hc.min_height_dp);
+            hc.placement.has_position = wp.window_has_pos;
+            hc.placement.x = wp.window_x;
+            hc.placement.y = wp.window_y;
+            hc.placement.maximized = wp.window_maximized;
+        }
+    }
+    uk::host::WindowPlacement opened_placement;  // as the window opened, once it has settled
     hc.capture_bmp = opts.capture_bmp;
     hc.capture_after_frames = 4;
     hc.capture_seq_dir = opts.capture_sequence_dir;
@@ -640,6 +656,33 @@ bool RunLauncher(void* hinstance) {
         in.back = ev.back;
         in.has_gamepad = connected;
         in.window_maximized = f.maximized;
+        // Window placement: the start records how the window opened (on Linux for a second, because a window
+        // manager may still place or maximize the window after it is shown); any later difference is the
+        // user's doing and goes into the preferences, to be written by the next save.
+        if (track_window && f.placement.valid) {
+            const uk::host::WindowPlacement& p = f.placement;
+            auto same = [](const uk::host::WindowPlacement& a, const uk::host::WindowPlacement& b) {
+                return a.width_dp == b.width_dp && a.height_dp == b.height_dp && a.maximized == b.maximized &&
+                       a.has_position == b.has_position && a.x == b.x && a.y == b.y;
+            };
+#ifdef _WIN32
+            constexpr double kSettleS = 0.0;  // the first frame already has the final placement
+#else
+            constexpr double kSettleS = 1.0;
+#endif
+            if (f.elapsed_s < kSettleS || !opened_placement.valid) {
+                opened_placement = p;
+            } else if (st.window_placement_changed || !same(p, opened_placement)) {
+                launcher_prefs::Prefs& wp = launcher_prefs::Get();
+                wp.window_width = p.width_dp;
+                wp.window_height = p.height_dp;
+                wp.window_has_pos = p.has_position;
+                wp.window_x = p.x;
+                wp.window_y = p.y;
+                wp.window_maximized = p.maximized;
+                st.window_placement_changed = true;
+            }
+        }
         // Button glyphs follow the first connected controller's family.
         {
             const input::DeviceInfo pad = input::GetDeviceInfo(0);
@@ -731,8 +774,9 @@ bool RunLauncher(void* hinstance) {
 
     bool launch_game = false;
     if (rr == uk::host::RunResult::Completed && st.request_play && !closed_by_os) {
-        // Play saves pending changes first; an unchanged configuration is never written.
-        if (st.settings_modified) lp::SaveSettings(st);
+        // Play saves pending changes first (a moved or resized window counts); an unchanged configuration
+        // is never written.
+        if (st.settings_modified || st.window_placement_changed) lp::SaveSettings(st);
         launch_game = true;
     } else {
         // Exit, window close, capture or init failure: strictly ZERO settings.toml writes.

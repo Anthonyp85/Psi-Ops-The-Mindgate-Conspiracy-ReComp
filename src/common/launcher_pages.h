@@ -52,6 +52,9 @@ struct LauncherState {
     bool request_exit = false;
     // False during BMP / sequence captures: nothing the scripted input changes is ever written.
     bool writes_allowed = true;
+    // The user moved, resized or maximized the window in this run: Play saves it with the settings (it never
+    // shows as an unsaved change, and Exit does not write it).
+    bool window_placement_changed = false;
     bool has_valid_game = false;
     app::DiscValidation disc_info{};
     bool has_disc_info = false;

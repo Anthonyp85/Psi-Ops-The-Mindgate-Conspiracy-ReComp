@@ -478,12 +478,18 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
     if (closed_by_os) *closed_by_os = false;
 
     const float scale = config.forced_scale > 0.0f ? config.forced_scale : 1.0f;
-    const int win_w = std::max(1, int(std::lround(float(std::max(1, config.width_dp)) * scale)));
-    const int win_h = std::max(1, int(std::lround(float(std::max(1, config.height_dp)) * scale)));
+    // A saved placement replaces the default size (and below, the position) of a resizable, decorated window.
+    const bool restore = config.resizable && !config.borderless && config.placement.valid;
+    const int want_w_dp = (restore && config.placement.width_dp > 0) ? config.placement.width_dp : config.width_dp;
+    const int want_h_dp = (restore && config.placement.height_dp > 0) ? config.placement.height_dp : config.height_dp;
+    const int win_w = std::max(1, int(std::lround(float(std::max(1, want_w_dp)) * scale)));
+    const int win_h = std::max(1, int(std::lround(float(std::max(1, want_h_dp)) * scale)));
 
     SDL_WindowFlags flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (config.resizable) flags |= SDL_WINDOW_RESIZABLE;
-    if (config.resizable && config.start_maximized && !config.borderless) flags |= SDL_WINDOW_MAXIMIZED;
+    if (config.resizable && !config.borderless && (config.start_maximized || (restore && config.placement.maximized))) {
+        flags |= SDL_WINDOW_MAXIMIZED;
+    }
     if (config.borderless) flags |= SDL_WINDOW_BORDERLESS;
     SDL_Window* win = SDL_CreateWindow(config.title_utf8.c_str(), win_w, win_h, flags);
     if (!win) {
@@ -507,6 +513,23 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
         return RunResult::InitFailed;
     }
     SDL_SetRenderVSync(ren, 1);
+    // Window positions exist on X11; a Wayland compositor neither reports nor accepts them.
+    const char* video_driver = SDL_GetCurrentVideoDriver();
+    const bool positions = video_driver && std::strcmp(video_driver, "wayland") != 0;
+    if (restore && positions && config.placement.has_position) {
+        const SDL_Point grab{config.placement.x + win_w / 2, config.placement.y + 16};
+        if (SDL_GetDisplayForPoint(&grab) != 0) SDL_SetWindowPosition(win, config.placement.x, config.placement.y);
+    }
+    // The normal (not maximized) placement; known from the request even when the window opens maximized.
+    WindowPlacement placement{};
+    if (config.resizable && !config.borderless) {
+        placement.valid = true;
+        placement.width_dp = want_w_dp;
+        placement.height_dp = want_h_dp;
+        placement.has_position = restore && positions && config.placement.has_position;
+        placement.x = placement.has_position ? config.placement.x : 0;
+        placement.y = placement.has_position ? config.placement.y : 0;
+    }
     if (config.resizable) {
         SDL_SetWindowMinimumSize(win, std::max(1, int(std::lround(float(std::max(1, config.min_width_dp)) * scale))),
                                  std::max(1, int(std::lround(float(std::max(1, config.min_height_dp)) * scale))));
@@ -694,6 +717,19 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
         frame.textures = &textures;
         frame.native_window = win;
         frame.maximized = (SDL_GetWindowFlags(win) & SDL_WINDOW_MAXIMIZED) != 0;
+        if (config.resizable && !config.borderless && !frame.maximized && !minimized) {
+            int ww = 0, wh = 0, wx = 0, wy = 0;
+            if (SDL_GetWindowSize(win, &ww, &wh) && ww > 0 && wh > 0) {
+                placement.valid = true;
+                placement.width_dp = int(std::lround(float(ww) / scale));
+                placement.height_dp = int(std::lround(float(wh) / scale));
+                placement.has_position = positions && SDL_GetWindowPosition(win, &wx, &wy);
+                placement.x = wx;
+                placement.y = wy;
+            }
+        }
+        frame.placement = placement;
+        frame.placement.maximized = frame.maximized;
         t_prev_frame = t_frame;
 
         ImGui_ImplSDLRenderer3_NewFrame();
