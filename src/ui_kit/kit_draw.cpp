@@ -35,7 +35,7 @@ void GlassPane(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, Glass kind) {
         case Glass::Subtle: fill = t.glass_subtle; line = t.divider; break;
     }
     const float bw = Hairline();
-    dl->AddRectFilled(a, b, fill, rounding);
+    Fill(dl, a, b, rounding, fill, t.surface_base);
     if (t.tier == RenderTier::Gpu && kind != Glass::Subtle) {
         // Faint top highlight: light catching the upper edge of the pane. Kept inside the rounded corners.
         const float inset = std::max(rounding, bw);
@@ -46,15 +46,22 @@ void GlassPane(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, Glass kind) {
     }
     // Border inset by half a hairline so it sits on the pane edge instead of straddling it.
     const float h = bw * 0.5f;
-    dl->AddRect(Grow(a, h, h), Grow(b, -h, -h), line, std::max(0.0f, rounding - h), 0, bw);
+    Stroke(dl, Grow(a, h, h), Grow(b, -h, -h), std::max(0.0f, rounding - h), line, bw);
 }
 
 void SoftShadow(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, float spread, ImU32 color, int layers) {
     if (!dl || spread <= 0.0f) return;
     const Theme& t = T();
     if (AlphaOf(color) == 0) color = WithAlpha(IM_COL32(0, 0, 0, 255), t.shadow_alpha);
-    const int n = std::max(1, layers > 0 ? layers : t.shadow_layers);
     const float base_a = float(AlphaOf(color)) / 255.0f;
+    if (Software()) {
+        // One unrounded strip under the bottom edge: reads as a drop shadow at the cost of a blit.
+        const float d = std::max(1.0f, std::round(spread * 0.25f));
+        const float inset = std::max(0.0f, rounding);
+        if (b.x - a.x > 2.0f * inset) dl->AddRectFilled(ImVec2(a.x + inset, b.y), ImVec2(b.x - inset, b.y + d), WithAlpha(color, base_a * 0.6f));
+        return;
+    }
+    const int n = std::max(1, layers > 0 ? layers : t.shadow_layers);
     // Per-layer alphas sum to the requested alpha at the rect edge, then fall off linearly outward.
     const float norm = 2.0f / float(n + 1);
     const float drop = std::round(spread * 0.25f);  // slight downward offset reads as light from above
@@ -88,7 +95,7 @@ void Glow(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, float radius, ImU3
 void GradientV(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 top, ImU32 bottom, float rounding) {
     if (!dl || b.x <= a.x || b.y <= a.y) return;
     if (Software()) {
-        dl->AddRectFilled(a, b, Mix(top, bottom, 0.5f), rounding);
+        Fill(dl, a, b, rounding, Mix(top, bottom, 0.5f));
         return;
     }
     if (rounding <= 0.0f) {
@@ -119,17 +126,109 @@ void FocusRing(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding) {
     const float th = std::max(1.0f, t.dp(2.0f));
     const float gap = t.dp(2.0f);
     const float e = gap + th * 0.5f;
-    dl->AddRect(ImVec2(a.x - e, a.y - e), ImVec2(b.x + e, b.y + e), t.focus_ring, rounding > 0.0f ? rounding + e : 0.0f,
-                0, th);
+    Stroke(dl, ImVec2(a.x - e, a.y - e), ImVec2(b.x + e, b.y + e), rounding > 0.0f ? rounding + e : 0.0f, t.focus_ring, th);
 }
 
-void Panel(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, ImU32 fill, ImU32 border) {
+void Panel(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, ImU32 fill, ImU32 border, ImU32 under) {
     if (!dl || b.x <= a.x || b.y <= a.y) return;
-    if (AlphaOf(fill) != 0) dl->AddRectFilled(a, b, fill, rounding);
+    Fill(dl, a, b, rounding, fill, under);
     if (AlphaOf(border) != 0) {
         const float bw = Hairline();
         const float h = bw * 0.5f;
-        dl->AddRect(Grow(a, h, h), Grow(b, -h, -h), border, std::max(0.0f, rounding - h), 0, bw);
+        Stroke(dl, Grow(a, h, h), Grow(b, -h, -h), std::max(0.0f, rounding - h), border, bw, under);
+    }
+}
+
+void Fill(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, ImU32 color, ImU32 under) {
+    if (!dl || b.x <= a.x || b.y <= a.y || AlphaOf(color) == 0) return;
+    if (!Software()) {
+        dl->AddRectFilled(a, b, color, rounding > 0.0f ? rounding : 0.0f);
+        return;
+    }
+    if (AlphaOf(color) < 255) {
+        const ImU32 u = (under ? under : T().glass) | IM_COL32_A_MASK;
+        color = Mix(u, color | IM_COL32_A_MASK, float(AlphaOf(color)) / 255.0f);
+    }
+    const float r = std::floor(std::min(rounding, 0.5f * std::min(b.x - a.x, b.y - a.y)));
+    if (r < 1.0f) {
+        dl->AddRectFilled(a, b, color);
+        return;
+    }
+    // Corner fans first. Each fan's apex sits one pixel inside its arc centre, so the anti-aliased fringe
+    // along its two straight edges lies entirely inside the slices drawn afterwards, which overwrite it
+    // (SDL's software blender rounds a same-colour blend down by one level, so a fringe left visible would
+    // show as a faint line).
+    constexpr float kHalfPi = 1.57079632679489661923f;
+    auto corner = [&](ImVec2 c, float ix, float iy, float a0) {
+        dl->PathLineTo(ImVec2(c.x + ix, c.y + iy));
+        dl->PathArcTo(c, r, a0, a0 + kHalfPi, 0);
+        dl->PathFillConvex(color);
+    };
+    corner(ImVec2(a.x + r, a.y + r), 1.0f, 1.0f, 2.0f * kHalfPi);    // top-left
+    corner(ImVec2(b.x - r, a.y + r), -1.0f, 1.0f, 3.0f * kHalfPi);   // top-right
+    corner(ImVec2(b.x - r, b.y - r), -1.0f, -1.0f, 0.0f);            // bottom-right
+    corner(ImVec2(a.x + r, b.y - r), 1.0f, -1.0f, kHalfPi);          // bottom-left
+    // Unrounded slices: these hit the software renderer's rect-fill fast path. They overlap each other and
+    // the fans' straight edges by kSeam pixels: SDL's software rasteriser drops the last pixel row / column
+    // of a quad (measured), so slices that merely abut, or overlap by one pixel, leave a seam. The side bands are drawn even when the height is exactly
+    // 2r (pills, circles), so the fans' horizontal edges are covered too.
+    constexpr float kSeam = 2.0f;
+    dl->AddRectFilled(ImVec2(std::max(a.x, a.x + r - kSeam), a.y), ImVec2(std::min(b.x, b.x - r + kSeam), b.y), color);
+    const float by0 = std::max(a.y, a.y + r - kSeam), by1 = std::min(b.y, b.y - r + kSeam);
+    dl->AddRectFilled(ImVec2(a.x, by0), ImVec2(a.x + r, by1), color);
+    dl->AddRectFilled(ImVec2(b.x - r, by0), ImVec2(b.x, by1), color);
+}
+
+void Stroke(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, ImU32 color, float thickness, ImU32 under) {
+    if (!dl || b.x < a.x || b.y < a.y || AlphaOf(color) == 0 || thickness <= 0.0f) return;
+    if (!Software()) {
+        dl->AddRect(a, b, color, rounding > 0.0f ? rounding : 0.0f, 0, thickness);
+        return;
+    }
+    // Opaque, so the corner steps below may overlap their neighbours without darker joins.
+    if (AlphaOf(color) < 255) {
+        const ImU32 u = (under ? under : T().glass) | IM_COL32_A_MASK;
+        color = Mix(u, color | IM_COL32_A_MASK, float(AlphaOf(color)) / 255.0f);
+    }
+    // Strips centred on the edges, like AddRect. With rounding they stop where the corner arc would start.
+    const float h = thickness * 0.5f;
+    const float r = std::floor(std::max(0.0f, std::min(rounding, 0.5f * std::min(b.x - a.x, b.y - a.y))));
+    if (r < 1.0f) {
+        dl->AddRectFilled(ImVec2(a.x - h, a.y - h), ImVec2(b.x + h, a.y + h), color);
+        dl->AddRectFilled(ImVec2(a.x - h, b.y - h), ImVec2(b.x + h, b.y + h), color);
+        dl->AddRectFilled(ImVec2(a.x - h, a.y + h), ImVec2(a.x + h, b.y - h), color);
+        dl->AddRectFilled(ImVec2(b.x - h, a.y + h), ImVec2(b.x + h, b.y - h), color);
+        return;
+    }
+    // Straight runs reach two pixels into the corner region so they overlap the first corner block (see the
+    // seam note in Fill).
+    if (b.x - a.x > 2.0f * r) {
+        dl->AddRectFilled(ImVec2(a.x + r - 2.0f, a.y - h), ImVec2(b.x - r + 2.0f, a.y + h), color);
+        dl->AddRectFilled(ImVec2(a.x + r - 2.0f, b.y - h), ImVec2(b.x - r + 2.0f, b.y + h), color);
+    }
+    if (b.y - a.y > 2.0f * r) {
+        dl->AddRectFilled(ImVec2(a.x - h, a.y + r - 2.0f), ImVec2(a.x + h, b.y - r + 2.0f), color);
+        dl->AddRectFilled(ImVec2(b.x - h, a.y + r - 2.0f), ImVec2(b.x + h, b.y - r + 2.0f), color);
+    }
+    // Corners: a short staircase of unrounded blocks along the arc (at most kMaxCornerSteps per corner),
+    // so pill outlines and focus rings stay closed without an anti-aliased path. Each block is the
+    // bounding box of one arc chord, grown by half the thickness.
+    constexpr int kMaxCornerSteps = 8;
+    const int steps = std::clamp(int(r / 2.0f), 1, kMaxCornerSteps);
+    constexpr float kHalfPi = 1.57079632679489661923f;
+    const ImVec2 centres[4] = {ImVec2(a.x + r, a.y + r), ImVec2(b.x - r, a.y + r), ImVec2(b.x - r, b.y - r),
+                               ImVec2(a.x + r, b.y - r)};
+    const float starts[4] = {2.0f * kHalfPi, 3.0f * kHalfPi, 0.0f, kHalfPi};
+    for (int c = 0; c < 4; ++c) {
+        ImVec2 prev(centres[c].x + r * std::cos(starts[c]), centres[c].y + r * std::sin(starts[c]));
+        for (int k = 1; k <= steps; ++k) {
+            const float ang = starts[c] + kHalfPi * float(k) / float(steps);
+            const ImVec2 p(centres[c].x + r * std::cos(ang), centres[c].y + r * std::sin(ang));
+            const float x0 = std::round(std::min(prev.x, p.x) - h), x1 = std::round(std::max(prev.x, p.x) + h);
+            const float y0 = std::round(std::min(prev.y, p.y) - h), y1 = std::round(std::max(prev.y, p.y) + h);
+            dl->AddRectFilled(ImVec2(x0, y0), ImVec2(std::max(x1, x0 + 1.0f), std::max(y1, y0 + 1.0f)), color);
+            prev = p;
+        }
     }
 }
 

@@ -27,7 +27,8 @@ public:
 
     // Case-insensitive match of every whitespace-separated term in `query` against label, description and
     // keywords. Results are ordered: label prefix matches, then label substring, then the rest; ties keep
-    // registration order. An empty query returns every entry in registration order.
+    // registration order. An empty query returns every entry in registration order. max_results <= 0 means
+    // unlimited.
     void Query(const char* query, std::vector<const SearchEntry*>& out, int max_results = 32) const;
 
 private:
@@ -38,8 +39,11 @@ private:
 // The shell calls RequestSettingFocus after switching to the entry's page. The request stays pending until
 // a row consumes it, or for a few frames, whichever comes first.
 void RequestSettingFocus(const char* setting_id);
-// True while a request for `setting_id` is pending. Used by BeginAdvanced to open the section that holds it.
+// True while a request for exactly `setting_id` is pending (false for a null or empty id).
 bool IsSettingFocusPending(const char* setting_id);
+// True while any request is pending. BeginAdvanced uses it to open (and keep open) a closed section, since
+// it cannot know which rows the section holds before drawing them.
+bool AnySettingFocusPending();
 // Called by BeginSettingRow. Returns true exactly once for the requested id and clears the request.
 bool ConsumeSettingFocus(const char* setting_id);
 // Call once per frame from the shell to expire stale requests.

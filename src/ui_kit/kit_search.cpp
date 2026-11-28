@@ -126,13 +126,12 @@ void RequestSettingFocus(const char* setting_id) {
     g_focus.active = true;
 }
 
-// A null or empty id asks whether ANY request is pending: BeginAdvanced cannot know which rows it holds
-// before drawing them, so it opens on any pending request and lets the matching row consume it.
 bool IsSettingFocusPending(const char* setting_id) {
-    if (!g_focus.active) return false;
-    if (!setting_id || !*setting_id) return true;
+    if (!g_focus.active || !setting_id || !*setting_id) return false;
     return g_focus.id == setting_id;
 }
+
+bool AnySettingFocusPending() { return g_focus.active; }
 
 bool ConsumeSettingFocus(const char* setting_id) {
     if (!g_focus.active || !setting_id || !*setting_id || g_focus.id != setting_id) return false;

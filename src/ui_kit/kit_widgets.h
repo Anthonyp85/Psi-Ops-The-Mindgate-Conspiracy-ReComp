@@ -55,15 +55,16 @@ int TabStrip(const char* id, const NavItem* items, int count, int selected);
 
 void PageHeader(const char* title, const char* description, Icon icon = Icon::None);
 void SectionHeader(const char* title, const char* subtitle = nullptr);
-void Spacer(int space_units = 2);  // vertical gap of Theme::space(space_units)
+void Spacer(int space_units = 2);  // leaves exactly Theme::space(space_units) below the previous item
 
 // Card container. BeginCard returns true when the card is visible; call EndCard only when it does
 // (same contract as ImGui::BeginChild is NOT used here: EndCard pairs with a true return).
 bool BeginCard(const char* id, const char* title = nullptr, Icon icon = Icon::None, float height_px = 0.0f);
 void EndCard();
 
-// Collapsible block for rarely used settings. Closed by default; state is not persisted.
-// Opens automatically when a search hit targets a row inside it (see kit_search.h).
+// Collapsible block for rarely used settings. Closed by default; the open state lives in ImGui state storage
+// (not persisted to disk). A pending search focus request opens it and it stays open (see kit_search.h).
+// Call EndAdvanced only when BeginAdvanced returned true.
 bool BeginAdvanced(const char* id, const char* label = "Advanced");
 void EndAdvanced();
 
@@ -93,7 +94,8 @@ bool Combo(const char* id, int* current, const char* const* items, int count);
 bool BeginCombo(const char* id, const char* preview);
 void EndCombo();
 
-// size_px {0,0} = fit content with the theme's control height.
+// size_px {0,0} = fit content with the theme's control height. Per component: > 0 is a size in pixels,
+// < 0 fills the available width (height) minus that amount, 0 fits the content.
 bool Button(const char* label, ButtonKind kind = ButtonKind::Secondary, ImVec2 size_px = ImVec2(0, 0),
             Icon icon = Icon::None);
 bool IconButton(const char* id, Icon icon, const char* tooltip = nullptr);

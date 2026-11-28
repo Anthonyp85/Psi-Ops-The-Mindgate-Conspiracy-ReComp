@@ -284,6 +284,7 @@ struct CardCtx {
 
 std::vector<CardCtx> g_cards;
 std::vector<std::unique_ptr<ImDrawListSplitter>> g_splitters;
+ImDrawListSplitter g_combo_splitter;   // Software tier: kit frame drawn under a native combo / input
 
 CardCtx* CurrentCard() {
     if (g_cards.empty()) return nullptr;
@@ -317,12 +318,9 @@ RowCtx g_row;
 float g_last_row_end = -FLT_MAX;
 float g_last_row_gap = 0;
 ImDrawList* g_last_row_dl = nullptr;
-int g_consumed_counter = 0;
 
 struct AdvCtx {
     ImGuiID id = 0;
-    bool temp_open = false;
-    int consumed_at_begin = 0;
 };
 std::vector<AdvCtx> g_adv;
 
@@ -399,7 +397,7 @@ void DrawRowWash(ImDrawList* dl, ImVec2 a, ImVec2 b, float amount, float pulse) 
     const float r = Software() ? Dp(t.radius_sm) : Dp(t.radius_md);
     if (amount > 0.001f) draw::Panel(dl, wa, wb, r, A(MulAlpha(t.glass_subtle, amount)), 0);
     if (pulse > 0.001f) {
-        draw::Panel(dl, wa, wb, r, A(MulAlpha(t.accent_subtle, pulse)), A(MulAlpha(t.accent, 0.7f * pulse)));
+        draw::Panel(dl, wa, wb, r, A(MulAlpha(t.accent_subtle, pulse)), A(MulAlpha(t.accent_bright, 0.7f * pulse)));
     }
 }
 
@@ -479,7 +477,6 @@ void BeginRowImpl(const SettingMeta& meta, ImVec2 want, bool use_cache, bool seg
     if (hit) {
         r.want_focus = true;
         r.scroll = true;
-        ++g_consumed_counter;
     }
 
     ImDrawList* dl = r.dl;
@@ -584,10 +581,15 @@ bool SegmentedImpl(const char* id, int* current, const char* const* labels, int 
             draw::Panel(dl, ImVec2(sx, p.y + pad), ImVec2(ex, p.y + pad + seg_h), rs,
                         A(MulAlpha(t.glass_subtle, 1.6f * hv)), 0);
         }
+        const char* label = labels[i] ? labels[i] : "";
+        const float inner = Dp(4);
+        // The selected label is semibold; when that does not fit a narrow segment, the regular face is
+        // tried before an ellipsis.
         ImFont* f = is_sel ? FontStrong() : FontBody();
+        if (is_sel && TextSize(f, label).x > (ex - sx) - 2.0f * inner) f = FontBody();
         const ImU32 col = is_sel ? t.text_primary : Mix(t.text_secondary, t.text_primary, hv);
         const float ty = p.y + pad + (seg_h - f->FontSize) * 0.5f;
-        DrawTextCentered(dl, f, sx + Dp(6), ex - Dp(6), ty, A(col), labels[i] ? labels[i] : "");
+        DrawTextCentered(dl, f, sx + inner, ex - inner, ty, A(col), label);
         if (foc) draw::FocusRing(dl, ImVec2(sx, p.y + pad), ImVec2(ex, p.y + pad + seg_h), rs);
         ImGui::PopID();
     }
@@ -617,6 +619,9 @@ bool SliderImpl(const char* id, V* v, V lo, V hi, const char* format, bool is_in
     for (ImGuiCol c : hidden) ImGui::PushStyleColor(c, clear);
     ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 2.0f * knob_r);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    // The hidden frame and grab are transparent (never drawn); zero rounding keeps them off the slow path anyway.
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, Software() ? 0.0f : ImGui::GetStyle().FrameRounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, Software() ? 0.0f : ImGui::GetStyle().GrabRounding);
     ImGui::SetNextItemWidth(track_w);
     const ImGuiSliderFlags flags = ImGuiSliderFlags_NoInput | ImGuiSliderFlags_AlwaysClamp;
     bool changed;
@@ -627,7 +632,7 @@ bool SliderImpl(const char* id, V* v, V lo, V hi, const char* format, bool is_in
     } else {
         changed = ImGui::SliderFloat("##s", v, lo, hi, format, flags);
     }
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar(4);
     ImGui::PopStyleColor(int(sizeof(hidden) / sizeof(hidden[0])));
 
     const ImGuiID iid = ImGui::GetItemID();
@@ -660,16 +665,16 @@ bool SliderImpl(const char* id, V* v, V lo, V hi, const char* format, bool is_in
     const ImU32 off = Mix(t.neutral[3], t.neutral[4], 0.6f);
     draw::Panel(dl, ImVec2(tx0, cy - th * 0.5f), ImVec2(tx1, cy + th * 0.5f), th * 0.5f, A(off), 0);
     if (kx > tx0 + 0.5f) {
-        draw::Panel(dl, ImVec2(tx0, cy - th * 0.5f), ImVec2(kx, cy + th * 0.5f), th * 0.5f, A(t.accent), 0);
+        draw::Panel(dl, ImVec2(tx0, cy - th * 0.5f), ImVec2(kx, cy + th * 0.5f), th * 0.5f, A(t.accent_bright), 0);
     }
     const float hv = HoverTween(iid, hov || act);
     const float r = knob_r + Dp(1) * hv;
     if (!Software() && hv > 0.001f) {
-        draw::Glow(dl, ImVec2(kx - r, cy - r), ImVec2(kx + r, cy + r), r, Dp(5), A(WithAlpha(t.accent, 0.40f * hv)));
+        draw::Glow(dl, ImVec2(kx - r, cy - r), ImVec2(kx + r, cy + r), r, Dp(5), A(WithAlpha(t.accent_bright, 0.35f * hv)));
     }
-    const ImU32 knob = act ? t.accent_pressed : Mix(Mix(t.accent_hover, t.text_primary, 0.12f), t.accent_hover, hv);
+    const ImU32 bright_hi = Mix(t.accent_bright, IM_COL32(255, 255, 255, 255), 0.25f);
+    const ImU32 knob = act ? bright_hi : Mix(t.accent_bright, bright_hi, 0.6f * hv);
     dl->AddCircleFilled(ImVec2(kx, cy), r, A(knob), 24);
-    dl->AddCircle(ImVec2(kx, cy), r - 0.5f, A(MulAlpha(t.text_primary, 0.55f + 0.35f * hv)), 24, Hairline());
     if (foc) draw::FocusRing(dl, ImVec2(tx0, a.y), ImVec2(tx1, b.y), Dp(t.radius_sm));
 
     if (with_box) {
@@ -789,20 +794,20 @@ float CapHeight() { return Dp(18); }
 
 float CapWidth(const CapGlyph& g) {
     if (g.shape != CapShape::Text) return Dp(22);
-    return std::max(Dp(20), TextSize(FontCaption(), g.text).x + 2.0f * Dp(6));
+    return std::max(Dp(20), TextSize(FontCaptionStrong(), g.text).x + 2.0f * Dp(6));
 }
 
 void DrawCap(ImDrawList* dl, ImVec2 p, const CapGlyph& g) {
     const Theme& t = T();
     const float w = CapWidth(g), h = CapHeight();
     const ImVec2 b(p.x + w, p.y + h);
-    draw::Panel(dl, p, b, Software() ? Dp(4) : h * 0.5f, A(t.raised), A(t.border_strong));
+    draw::Panel(dl, p, b, h * 0.5f, A(t.raised), A(t.border_strong));
     const ImU32 col = A(t.text_primary);
     const ImVec2 c(Snap(p.x + w * 0.5f), Snap(p.y + h * 0.5f));
     const float s = Dp(4.5f), th = std::max(1.0f, Dp(1.4f));
     switch (g.shape) {
         case CapShape::Text: {
-            ImFont* f = FontCaption();
+            ImFont* f = FontCaptionStrong();
             DrawTextCentered(dl, f, p.x, b.x, p.y + (h - f->FontSize) * 0.5f, col, g.text);
             break;
         }
@@ -858,7 +863,7 @@ int NavRail(const char* id, const NavItem* items, int count, int selected, float
     const float inner = Dp(10);
     const float isz = Dp(16);
     const bool icons = HasIcons();
-    ImFont* fc = FontCaption();
+    ImFont* fc = FontCaptionStrong();
     ImFont* fb = FontBody();
     ImFont* fs = FontStrong();
 
@@ -887,7 +892,7 @@ int NavRail(const char* id, const NavItem* items, int count, int selected, float
         const ImVec2 a(o.x + padx, Snap(o.y + sy)), b(o.x + padx + iw, Snap(o.y + sy) + item_h);
         draw::Panel(dl, a, b, r, A(t.accent_subtle), 0);
         const float mw = std::max(2.0f, Dp(3));
-        dl->AddRectFilled(ImVec2(a.x, a.y + Dp(8)), ImVec2(a.x + mw, b.y - Dp(8)), A(t.accent_hover), mw * 0.5f);
+        draw::Fill(dl, ImVec2(a.x, a.y + Dp(8)), ImVec2(a.x + mw, b.y - Dp(8)), mw * 0.5f, A(t.accent_bright));
     }
 
     int clicked = -1;
@@ -926,7 +931,7 @@ int NavRail(const char* id, const NavItem* items, int count, int selected, float
             const float right = b.x - inner - (it.attention ? Dp(12) : 0.0f);
             draw::TextEllipsis(dl, f, f->FontSize, ImVec2(Snap(x), Snap(iy + (item_h - f->FontSize) * 0.5f)), col,
                                it.label ? it.label : "", std::max(1.0f, right - x));
-            if (it.attention) dl->AddCircleFilled(ImVec2(b.x - inner - Dp(3), iy + item_h * 0.5f), Dp(3), A(t.accent_hover), 12);
+            if (it.attention) dl->AddCircleFilled(ImVec2(b.x - inner - Dp(3), iy + item_h * 0.5f), Dp(3), A(t.accent_bright), 12);
         } else {
             if (has_icon) {
                 draw::IconGlyph(dl, ImVec2(a.x + (iw - isz) * 0.5f, iy + (item_h - isz) * 0.5f), isz, it.icon, col);
@@ -934,7 +939,7 @@ int NavRail(const char* id, const NavItem* items, int count, int selected, float
                 DrawTextCentered(dl, fs, a.x, b.x, iy + (item_h - fs->FontSize) * 0.5f, col, it.label,
                                  NextCodepoint(it.label));
             }
-            if (it.attention) dl->AddCircleFilled(ImVec2(a.x + iw * 0.5f + Dp(10), iy + Dp(9)), Dp(3), A(t.accent_hover), 12);
+            if (it.attention) dl->AddCircleFilled(ImVec2(a.x + iw * 0.5f + Dp(10), iy + Dp(9)), Dp(3), A(t.accent_bright), 12);
             if (it.label && *it.label) ImGui::SetItemTooltip("%s", it.label);
         }
         ImGui::PopID();
@@ -1009,7 +1014,7 @@ int TabStrip(const char* id, const NavItem* items, int count, int selected) {
         }
         draw::TextEllipsis(dl, f, f->FontSize, ImVec2(Snap(x), Snap(a.y + (ph - f->FontSize) * 0.5f)), col, label,
                            std::max(1.0f, b.x - inner - x));
-        if (it.attention) dl->AddCircleFilled(ImVec2(b.x - Dp(12), a.y + Dp(8)), Dp(3), A(t.accent_hover), 12);
+        if (it.attention) dl->AddCircleFilled(ImVec2(b.x - Dp(12), a.y + Dp(8)), Dp(3), A(t.accent_bright), 12);
         ImGui::PopID();
     }
     ImGui::PopItemFlag();
@@ -1032,7 +1037,7 @@ void PageHeader(const char* title, const char* description, Icon icon) {
     float x = p.x;
     if (HasIcons() && icon != Icon::None) {
         const float isz = Dp(22);
-        draw::IconGlyph(dl, ImVec2(x, p.y + (ft->FontSize - isz) * 0.5f), isz, icon, A(t.accent_hover));
+        draw::IconGlyph(dl, ImVec2(x, p.y + (ft->FontSize - isz) * 0.5f), isz, icon, A(t.accent_bright));
         x += isz + Dp(10);
     }
     DrawText(dl, ft, ImVec2(x, p.y), A(t.text_primary), title ? title : "");
@@ -1052,7 +1057,7 @@ void SectionHeaderImpl(const char* title, const char* subtitle, Icon icon) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const float w = AvailW();
-    ImFont* fs = FontStrong();
+    ImFont* fs = FontCaptionStrong();
     ImFont* fc = FontCaption();
     const float top = Compact() ? Dp(2) : Dp(6);
     const float y = p.y + top;
@@ -1166,7 +1171,12 @@ bool BeginAdvanced(const char* id, const char* label) {
     const ImGuiID aid = ImGui::GetID("##adv");
     ImGuiStorage* st = ImGui::GetStateStorage();
     bool open = st->GetBool(aid, false);
-    const bool temp = !open && IsSettingFocusPending(nullptr);
+    // A pending search jump may target a row inside: open (and stay open) so that row can consume it.
+    // The rows are unknown until drawn, so any pending request opens every closed section it passes.
+    if (!open && AnySettingFocusPending()) {
+        open = true;
+        st->SetBool(aid, true);
+    }
 
     const RowPlace place = PlaceRow();
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1180,12 +1190,12 @@ bool BeginAdvanced(const char* id, const char* label) {
     const ImGuiID hid = ImGui::GetItemID();
     const bool hov = ImGui::IsItemHovered(), foc = ImGui::IsItemFocused();
     if (pressed) {
-        open = !(open || temp);
+        open = !open;
         st->SetBool(aid, open);
     }
     const ImVec2 a(place.x0, place.y0 + (place.divider ? Hairline() : 0.0f)), b(place.x1, place.y0 + h);
     DrawRowWash(dl, a, b, motion::Tween(Salt(hid, kSaltWash), (hov || foc) ? 1.0f : 0.0f, t.dur_fast), 0.0f);
-    const bool show = open || (temp && !pressed);
+    const bool show = open;
     const ImU32 col = A(Mix(t.text_secondary, t.text_primary, HoverTween(hid, hov)));
     const float isz = Dp(13);
     const float cy = place.y0 + h * 0.5f;
@@ -1207,7 +1217,7 @@ bool BeginAdvanced(const char* id, const char* label) {
     }
     const float alpha = motion::TweenFrom(fade, 0.0f, 1.0f, t.dur_normal);
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * alpha);
-    g_adv.push_back(AdvCtx{aid, temp && !pressed, g_consumed_counter});
+    g_adv.push_back(AdvCtx{aid});
     return true;
 }
 
@@ -1215,9 +1225,8 @@ void EndAdvanced() {
     if (g_adv.empty()) return;
     const AdvCtx c = g_adv.back();
     g_adv.pop_back();
+    (void)c;
     ImGui::PopStyleVar();
-    // Opened for a pending search jump: keep it open only if one of its rows took the focus.
-    if (c.temp_open && g_consumed_counter != c.consumed_at_begin) ImGui::GetStateStorage()->SetBool(c.id, true);
     ImGui::PopID();
 }
 
@@ -1293,7 +1302,7 @@ bool Toggle(const char* id, bool* value) {
     const float kx = p.x + inset + travel * k;
     const ImVec2 ka(kx, p.y + inset), kb(kx + kw, p.y + inset + d);
     if (!Software()) draw::SoftShadow(dl, ka, kb, d * 0.5f, Dp(2), WithAlpha(IM_COL32(0, 0, 0, 255), 0.25f * ImGui::GetStyle().Alpha), 2);
-    dl->AddRectFilled(ka, kb, A(t.text_primary), d * 0.5f);
+    draw::Fill(dl, ka, kb, d * 0.5f, A(t.text_primary));
     if (foc) draw::FocusRing(dl, p, b, rr);
     return pressed && value;
 }
@@ -1320,22 +1329,46 @@ bool BeginCombo(const char* id, const char* preview) {
     const float h = ImGui::GetFrameHeight();
     const ImVec2 fpad = ImGui::GetStyle().FramePadding;
 
+    // Software tier: the native frame is made invisible and unrounded, and the kit draws the rounded frame
+    // itself (draw::Fill / Stroke) into a channel below the combo's text once its state is known.
+    const bool sw = Software();
+    const ImU32 none = IM_COL32(0, 0, 0, 0);
     const std::pair<ImGuiCol, ImU32> colors[] = {
-        {ImGuiCol_FrameBg, t.raised},         {ImGuiCol_FrameBgHovered, t.raised_hover},
-        {ImGuiCol_FrameBgActive, t.raised_active}, {ImGuiCol_Button, t.raised},
-        {ImGuiCol_ButtonHovered, t.raised_hover},  {ImGuiCol_ButtonActive, t.raised_active},
-        {ImGuiCol_Border, t.border},          {ImGuiCol_NavHighlight, IM_COL32(0, 0, 0, 0)},
+        {ImGuiCol_FrameBg, sw ? none : t.raised},
+        {ImGuiCol_FrameBgHovered, sw ? none : t.raised_hover},
+        {ImGuiCol_FrameBgActive, sw ? none : t.raised_active},
+        {ImGuiCol_Button, sw ? none : t.raised},
+        {ImGuiCol_ButtonHovered, sw ? none : t.raised_hover},
+        {ImGuiCol_ButtonActive, sw ? none : t.raised_active},
+        {ImGuiCol_Border, t.border},
+        {ImGuiCol_NavHighlight, none},
     };
+    const ImGuiStyle& style = ImGui::GetStyle();
+    if (sw) {
+        g_combo_splitter.Split(dl, 2);
+        g_combo_splitter.SetCurrentChannel(dl, 1);
+    }
     for (const auto& c : colors) ImGui::PushStyleColor(c.first, c.second);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, Hairline());
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, Dp(t.radius_sm));
-    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, Dp(t.radius_md));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, sw ? 0.0f : Hairline());
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, sw ? 0.0f : Dp(t.radius_sm));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, sw ? 0.0f : Dp(t.radius_md));
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, sw ? 0.0f : style.ScrollbarRounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, sw ? 0.0f : style.GrabRounding);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Dp(6), Dp(6)));
     const ImGuiComboFlags flags = icons ? ImGuiComboFlags_NoArrowButton : ImGuiComboFlags_None;
     const bool open = ImGui::BeginCombo("##combo", icons ? nullptr : (preview ? preview : ""), flags);
     // Popping inside the popup's Begin/End is the Push/Begin/Pop/End pattern Dear ImGui allows.
-    ImGui::PopStyleVar(4);
+    ImGui::PopStyleVar(6);
     ImGui::PopStyleColor(int(sizeof(colors) / sizeof(colors[0])));
+    if (sw) {
+        // With the popup open the last item is the popup window, so the frame shows its active state.
+        const bool hov = !open && ImGui::IsItemHovered();
+        const bool act = open || ImGui::IsItemActive();
+        g_combo_splitter.SetCurrentChannel(dl, 0);
+        draw::Panel(dl, p, ImVec2(p.x + w, p.y + h), Dp(t.radius_sm),
+                    A(act ? t.raised_active : (hov ? t.raised_hover : t.raised)), A(t.border));
+        g_combo_splitter.Merge(dl);
+    }
 
     if (icons) {
         const float isz = Dp(14);
@@ -1386,7 +1419,7 @@ bool Button(const char* label, ButtonKind kind, ImVec2 size_px, Icon icon) {
     const Theme& t = T();
     if (!label) label = "";
     const bool cta = kind == ButtonKind::Cta;
-    ImFont* f = cta ? FontStrong() : FontBody();
+    ImFont* f = FontStrong();
     const char* end = LabelEnd(label);
     const float tw = TextSize(f, label, end).x;
     const bool has_icon = icon != Icon::None && HasIcons();
@@ -1495,7 +1528,7 @@ bool ChoiceCard(const char* id, const char* title, const char* subtitle, Icon ic
         draw::Panel(dl, p, b, r, A(MulAlpha(t.accent_subtle, s)), 0);
         const float bw = std::max(1.0f, Dp(1.5f));
         const float hb = bw * 0.5f;
-        dl->AddRect(ImVec2(p.x + hb, p.y + hb), ImVec2(b.x - hb, b.y - hb), A(MulAlpha(t.accent_hover, s)), r - hb, 0, bw);
+        draw::Stroke(dl, ImVec2(p.x + hb, p.y + hb), ImVec2(b.x - hb, b.y - hb), r - hb, A(MulAlpha(t.accent_bright, s)), bw);
     }
 
     dl->PushClipRect(p, b, true);
@@ -1512,8 +1545,11 @@ bool ChoiceCard(const char* id, const char* title, const char* subtitle, Icon ic
     if (subtitle && *subtitle) DrawText(dl, fc, ImVec2(p.x + pad, y), A(t.text_tertiary), subtitle, nullptr, text_w);
     if (s > 0.001f) {
         const ImVec2 cc(b.x - pad - check * 0.5f + Dp(4), p.y + pad + check * 0.5f - Dp(4));
-        dl->AddCircleFilled(cc, check * 0.5f, A(MulAlpha(t.accent, s)), 20);
-        VectorIcon(dl, ImVec2(cc.x - check * 0.5f, cc.y - check * 0.5f), check, Icon::Check, A(MulAlpha(t.text_on_accent, s)));
+        dl->AddCircleFilled(cc, check * 0.5f, A(MulAlpha(t.accent_bright, s)), 20);
+        const ImU32 mark = A(MulAlpha(ContrastText(t.accent_bright), s));
+        const ImVec2 cp(cc.x - check * 0.5f, cc.y - check * 0.5f);
+        if (HasIcons()) draw::IconGlyph(dl, ImVec2(cp.x + check * 0.15f, cp.y + check * 0.15f), check * 0.7f, Icon::Check, mark);
+        else VectorIcon(dl, cp, check, Icon::Check, mark);
     }
     dl->PopClipRect();
     if (foc) draw::FocusRing(dl, p, b, r);
@@ -1529,22 +1565,32 @@ bool SearchBox(const char* id, char* buffer, size_t capacity, const char* hint) 
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const float w = ImGui::CalcItemWidth();
     const float h = ImGui::GetFrameHeight();
-    const float r = Software() ? Dp(t.radius_sm) : h * 0.5f;
+    const float r = h * 0.5f;
     const float isz = Dp(14);
     const ImVec2 fpad = ImGui::GetStyle().FramePadding;
     const float padx = Dp(12) + (icons ? isz + Dp(8) : 0.0f);
+    // Software tier: the native frame is invisible and unrounded; the kit draws the pill underneath.
+    const bool sw = Software();
+    const ImU32 none = IM_COL32(0, 0, 0, 0);
+    const ImU32 fill_idle = TrackFill();
+    const ImU32 fill_hover = sw ? Mix(TrackFill(), t.raised, 0.5f) : WithAlpha(t.neutral[0], 0.30f);
+    const ImU32 fill_active = sw ? Mix(TrackFill(), t.neutral[0], 0.4f) : WithAlpha(t.neutral[0], 0.55f);
 
     const std::pair<ImGuiCol, ImU32> colors[] = {
-        {ImGuiCol_FrameBg, TrackFill()},
-        {ImGuiCol_FrameBgHovered, Software() ? Mix(TrackFill(), t.raised, 0.5f) : WithAlpha(t.neutral[0], 0.30f)},
-        {ImGuiCol_FrameBgActive, Software() ? Mix(TrackFill(), t.neutral[0], 0.4f) : WithAlpha(t.neutral[0], 0.55f)},
+        {ImGuiCol_FrameBg, sw ? none : fill_idle},
+        {ImGuiCol_FrameBgHovered, sw ? none : fill_hover},
+        {ImGuiCol_FrameBgActive, sw ? none : fill_active},
         {ImGuiCol_Border, t.border},
         {ImGuiCol_TextDisabled, t.text_tertiary},
-        {ImGuiCol_NavHighlight, IM_COL32(0, 0, 0, 0)},
+        {ImGuiCol_NavHighlight, none},
     };
+    if (sw) {
+        g_combo_splitter.Split(dl, 2);
+        g_combo_splitter.SetCurrentChannel(dl, 1);
+    }
     for (const auto& c : colors) ImGui::PushStyleColor(c.first, c.second);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, r);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, Hairline());
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, sw ? 0.0f : r);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, sw ? 0.0f : Hairline());
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padx, fpad.y));
     ImGui::SetNextItemWidth(w);
     const bool changed = ImGui::InputTextWithHint("##q", hint ? hint : "", buffer, capacity);
@@ -1553,13 +1599,19 @@ bool SearchBox(const char* id, char* buffer, size_t capacity, const char* hint) 
     const bool act = ImGui::IsItemActive(), foc = ImGui::IsItemFocused();
     MarkRowFocus(foc || act);
     const ImVec2 b(p.x + w, p.y + h);
+    if (sw) {
+        const bool hov = ImGui::IsItemHovered();
+        g_combo_splitter.SetCurrentChannel(dl, 0);
+        draw::Panel(dl, p, b, r, A(act ? fill_active : (hov ? fill_hover : fill_idle)), act ? 0 : A(t.border));
+        g_combo_splitter.Merge(dl);
+    }
     if (icons) {
         draw::IconGlyph(dl, ImVec2(p.x + Dp(12), p.y + (h - isz) * 0.5f), isz, Icon::Search,
                         A(act ? t.text_secondary : t.text_tertiary));
     }
     if (act) {
         const float bw = Hairline(), hb = bw * 0.5f;
-        dl->AddRect(ImVec2(p.x + hb, p.y + hb), ImVec2(b.x - hb, b.y - hb), A(WithAlpha(t.accent_hover, 0.85f)), r - hb, 0, bw);
+        draw::Stroke(dl, ImVec2(p.x + hb, p.y + hb), ImVec2(b.x - hb, b.y - hb), r - hb, A(WithAlpha(t.accent_bright, 0.85f)), bw);
     } else if (foc) {
         draw::FocusRing(dl, p, b, r);
     }
@@ -1572,12 +1624,12 @@ bool SearchBox(const char* id, char* buffer, size_t capacity, const char* hint) 
 
 void Badge(const char* text, Severity severity) {
     const Tone& tone = ToneOf(severity);
-    ImFont* f = FontCaption();
+    ImFont* f = FontCaptionStrong();
     const float h = Dp(20), padx = Dp(8);
     const float w = TextSize(f, text ? text : "").x + 2.0f * padx;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
-    draw::Panel(dl, p, ImVec2(p.x + w, p.y + h), Software() ? Dp(4) : h * 0.5f, A(MulAlpha(tone.bg, 1.4f)), A(tone.border));
+    draw::Panel(dl, p, ImVec2(p.x + w, p.y + h), h * 0.5f, A(MulAlpha(tone.bg, 1.4f)), A(tone.border));
     DrawText(dl, f, ImVec2(p.x + padx, p.y + (h - f->FontSize) * 0.5f), A(tone.fg), text ? text : "");
     ImGui::Dummy(ImVec2(w, h));
 }
@@ -1590,7 +1642,7 @@ void Chip(const char* text, Icon icon) {
     const float w = TextSize(f, text ? text : "").x + 2.0f * padx + (has_icon ? isz + Dp(6) : 0.0f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
-    draw::Panel(dl, p, ImVec2(p.x + w, p.y + h), Software() ? Dp(4) : h * 0.5f, 0, A(t.border_strong));
+    draw::Panel(dl, p, ImVec2(p.x + w, p.y + h), h * 0.5f, 0, A(t.border_strong));
     float x = p.x + padx;
     if (has_icon) {
         draw::IconGlyph(dl, ImVec2(x, p.y + (h - isz) * 0.5f), isz, icon, A(t.text_secondary));
@@ -1640,15 +1692,16 @@ void Progress(float fraction, const char* overlay, float width_px) {
     draw::Panel(dl, a, b, r, A(t.neutral[3]), 0);
     if (fraction >= 0.0f) {
         const float fw = bw * std::clamp(fraction, 0.0f, 1.0f);
-        if (fw >= 1.0f) draw::Panel(dl, a, ImVec2(a.x + std::max(fw, bar_h), b.y), r, A(t.accent), 0);
+        if (fw >= 1.0f) draw::Panel(dl, a, ImVec2(a.x + std::max(fw, bar_h), b.y), r, A(t.accent_bright), 0);
     } else {
         motion::RequestFrames(2);
         const double period = 1.4;
-        const float ph = float(std::fmod(motion::Time(), period) / period);
+        // Phase offset by half a period so the frozen Settled clock (Time() == 0) shows the segment mid-track.
+        const float ph = float(std::fmod(motion::Time() + 0.5 * period, period) / period);
         const float seg = bw * 0.32f;
         const float x = a.x - seg + motion::Evaluate(motion::Ease::InOutSine, ph) * (bw + seg);
         dl->PushClipRect(a, b, true);
-        draw::Panel(dl, ImVec2(x, a.y), ImVec2(x + seg, b.y), r, A(t.accent), 0);
+        draw::Panel(dl, ImVec2(x, a.y), ImVec2(x + seg, b.y), r, A(t.accent_bright), 0);
         dl->PopClipRect();
     }
     if (has_text) DrawText(dl, f, ImVec2(b.x + text_gap, p.y + (line_h - f->FontSize) * 0.5f), A(t.text_secondary), overlay);
@@ -1815,7 +1868,7 @@ void TextWrappedSecondary(const char* text) {
 
 namespace {
 constexpr int kTableColors = 6;
-constexpr int kTableVars = 1;
+constexpr int kTableVars = 3;
 }  // namespace
 
 void PushTableStyle() {
@@ -1827,6 +1880,10 @@ void PushTableStyle() {
     ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, Software() ? t.glass_subtle : MulAlpha(t.glass_subtle, 0.8f));
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, t.glass_subtle);
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, Compact() ? ImVec2(Dp(8), Dp(4)) : ImVec2(Dp(10), Dp(7)));
+    // Scrolling tables get a child window with a scrollbar: keep it unrounded on the Software tier.
+    const ImGuiStyle& style = ImGui::GetStyle();
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, Software() ? 0.0f : style.ScrollbarRounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, Software() ? 0.0f : style.GrabRounding);
 }
 
 void PopTableStyle() {
