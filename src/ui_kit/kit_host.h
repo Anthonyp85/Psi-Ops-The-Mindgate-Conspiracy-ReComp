@@ -78,8 +78,9 @@ struct Frame {
 struct WindowRequest {
     bool quit = false;      // end the loop (Play or Exit was chosen)
     bool minimize = false;
-    // Custom-frame hit testing, client pixels: dragging inside drag_rect moves the window, except over
-    // the no_drag_rects (buttons, search box).
+    // Custom-frame hit testing, in Dear ImGui display coordinates (the space of ImGuiIO::DisplaySize, which
+    // is what the shell lays out in; hosts convert to their native units): dragging inside drag_rect moves
+    // the window, except over the no_drag_rects (buttons, search box).
     ImVec4 drag_rect{};
     std::vector<ImVec4> no_drag_rects;
 };
@@ -91,9 +92,12 @@ struct Callbacks {
     // frame. The place to adjust ImGuiIO backend flags (for example ui_kit::PadSyncBackendFlag) so they
     // apply to this frame. May be null.
     std::function<void(ImGuiIO&)> before_new_frame;
-    // Build one ImGui frame. Called between ImGui::NewFrame and ImGui::Render.
+    // Build one ImGui frame. Called between ImGui::NewFrame and ImGui::Render. The callback owns the
+    // animation clock: it calls ui_kit::motion::NewFrame(frame.delta_s) first. Hosts never advance it; they
+    // only read ui_kit::motion::AnyActive() and call ui_kit::motion::Reset() after destroying the context.
     std::function<WindowRequest(const Frame&)> frame;
     // Polled while idle: return true to render another frame (gamepad activity, background work).
+    // Gamepad and sensor events do not wake the loop by themselves, so pad input must be reported here.
     std::function<bool()> needs_frame;
     // True while a gamepad is connected (idle wait uses a shorter timeout so presses are seen promptly).
     std::function<bool()> pad_connected;
