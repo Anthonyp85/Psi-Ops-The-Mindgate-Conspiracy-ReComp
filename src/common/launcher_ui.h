@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 6-Tab Pre-Game Graphical Launcher (Win32 + D3D12 PerMonitorV2 & Linux SDL3 SDL_Renderer 1280x800).
-// Torn down cleanly before game boot; guarantees zero settings.toml writes on unconfigured Exit.
+// Pre-game launcher on the launcher kit (Win32 + D3D12 on Windows, SDL3 + SDL_Renderer on Linux / Steam Deck).
+// Torn down cleanly before game boot; guarantees zero settings.toml writes on an unconfigured exit.
 
 #pragma once
 
