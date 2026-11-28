@@ -134,6 +134,21 @@ ImU32 OpaqueOverBase(ImU32 c) {
     return Mix(T().surface_base | IM_COL32_A_MASK, c | IM_COL32_A_MASK, a);
 }
 
+// A colour one step away from the focus ring that nothing else in the theme uses. While the page draws, the
+// shell's theme copy carries it as focus_ring so the focused item can be found in the content draw list (see
+// the end-of-page scrolling in DrawShell): Dear ImGui v1.91.0 has no public accessor for the nav item.
+ImU32 FocusProbeColour(const Theme& t) {
+    const ImU32 used[] = {t.focus_ring, t.accent, t.accent_bright, t.accent_hover, t.accent_pressed, t.text_primary,
+                          t.text_secondary, t.text_on_accent};
+    for (ImU32 flip = 1; flip < 64; flip <<= 1) {
+        const ImU32 c = (t.focus_ring ^ flip) | IM_COL32_A_MASK;
+        bool clash = false;
+        for (ImU32 u : used) clash = clash || ((u | IM_COL32_A_MASK) == c);
+        if (!clash) return c;
+    }
+    return t.focus_ring;
+}
+
 // Width of a HintBar row (same layout code as HintBar, nothing drawn).
 float MeasureHints(const Hint* hints, int count, PadStyle style) {
     return std::ceil(HintBarSize(hints, count, style).x);
@@ -413,8 +428,15 @@ void DrawQuickFind(const ShellConfig& config, ShellState& state, const ShellCall
     dl->AddRectFilled(ImVec2(p0.x + Dp(1), p0.y + head_h - 1.0f), ImVec2(p1.x - Dp(1), p0.y + head_h), t.divider);
     dl->AddRectFilled(ImVec2(p0.x + Dp(1), p1.y - foot_h), ImVec2(p1.x - Dp(1), p1.y - foot_h + 1.0f), t.divider);
 
-    // L1 / R1 jump between page groups.
-    int focus_to = appearing ? state.palette_cursor : -1;
+    // The cursor is an explicit list selection: highlighted and picked by A / Enter as soon as the list is
+    // opened or used without the pointer (palette_selecting); with the pointer alone hover is enough.
+    if (io.NavVisible) state.palette_selecting = true;
+    ImGuiStorage* st = ImGui::GetStateStorage();
+    const ImGuiID refocus_key = ImGui::GetID("##ui_kit_qf_refocus");
+    int focus_to = appearing ? state.palette_cursor : st->GetInt(refocus_key, -1);
+    st->SetInt(refocus_key, -1);
+
+    // L1 / R1 jump to the first row of the previous / next page group (wrapping).
     if (count > 0 && (input.page_next || input.page_prev)) {
         const int cur_page = state.index.At(state.palette_cursor).page_index;
         int target = -1;
@@ -474,10 +496,16 @@ void DrawQuickFind(const ShellConfig& config, ShellState& state, const ShellCall
             if (ImGui::InvisibleButton("##qf", ImVec2(row_w, Dp(kQuickRowDp)))) picked = i;
             const bool foc = ImGui::IsItemFocused();
             const bool hov = ImGui::IsItemHovered();
-            if (foc) state.palette_cursor = i;
+            // Navigation focus drives the cursor, except on a frame that moves it by request (the old row is
+            // still focused until the request resolves next frame).
+            if (foc && focus_to < 0) state.palette_cursor = i;
+            // Pointer movement over a row moves the cursor there; the D-pad continues from it.
+            if (hov && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f) && state.palette_cursor != i) {
+                state.palette_cursor = i;
+                st->SetInt(refocus_key, i);
+            }
             const ImVec2 b(a.x + row_w, a.y + Dp(kQuickRowDp));
-            // Focus wash only while navigation is visible (the focus ring follows the same rule); hover always.
-            const bool cur = i == state.palette_cursor && io.NavVisible;
+            const bool cur = i == state.palette_cursor && state.palette_selecting;
             if (cur || hov) draw::Fill(ldl, a, b, Dp(t.radius_sm), cur ? t.accent_subtle : t.glass_subtle, panel);
             const char* desc = e.meta && e.meta->description ? e.meta->description : "";
             const float block = fb->FontSize + (*desc ? Dp(1) + fc->FontSize : 0.0f);
@@ -503,7 +531,7 @@ void DrawQuickFind(const ShellConfig& config, ShellState& state, const ShellCall
     // A / Enter fall back to the highlighted cursor row when no row reported a press this frame.
     const bool confirm = ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false) || ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
                          ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
-    if (picked < 0 && confirm && count > 0 && !appearing && io.NavVisible) picked = state.palette_cursor;
+    if (picked < 0 && confirm && count > 0 && !appearing && state.palette_selecting) picked = state.palette_cursor;
     bool close = !state.palette_open || input.modal_blocking;
     if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) close = true;
     if (picked >= 0 && picked < count) {
@@ -654,7 +682,15 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
         }
     }
     if (!blocked && !state.palette_open && input.start && can_play) res.play = true;
-    if (!blocked && input.back) state.palette_open = !state.palette_open;
+    if (!blocked && input.back) {
+        state.palette_open = !state.palette_open;
+        if (state.palette_open) {
+            // Opened with the controller: the first row is selected and A picks it right away.
+            state.palette_cursor = 0;
+            state.palette_selecting = true;
+        }
+    }
+    if (!state.palette_open) state.palette_selecting = false;
 
     // ---- Root window ---------------------------------------------------------------------------------------
     // Navigation must never be left without a window (a focus request that found no item, a click that
@@ -937,6 +973,7 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
 
     // ---- Content -------------------------------------------------------------------------------------------
     const bool appearing = state.active != state.prev_active;
+    bool hold_status_chips = false;  // see the end-of-page scrolling below
     if (HasArea(L.content)) {
         const float cw = L.content.z - L.content.x;
         const float col_w = std::max(1.0f, L.column.z - L.column.x);
@@ -960,6 +997,16 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
             }
             const bool faded = alpha < 1.0f;
             if (faded) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * alpha);
+
+            // Focus probe: the page draws with a theme copy whose focus ring has a unique colour (visually the
+            // same), so the focused item's rect can be read back from this child's draw list afterwards.
+            static Theme probe_theme;
+            probe_theme = t;
+            probe_theme.focus_ring = FocusProbeColour(t);
+            SetTheme(&probe_theme);
+            ImGui::PushStyleColor(ImGuiCol_NavHighlight, probe_theme.focus_ring);
+            ImDrawList* cdl = ImGui::GetWindowDrawList();
+            const int probe_vtx0 = cdl->VtxBuffer.Size;
 
             // Banners.
             std::vector<BannerSpec> banners;
@@ -1006,6 +1053,86 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
                 if (page.draw) page.draw(ctx);
                 ImGui::PopID();
             }
+            ImGui::PopStyleColor();
+            SetTheme(&t);
+
+
+            // ---- End-of-page scrolling ----
+            // Rows without a focusable control at the end (or start) of a page are unreachable by D-pad focus.
+            // When Down / Up is pressed on the last / first focusable item and focus does not move, the content
+            // scrolls one row instead. Detection: the focused item's rect (from the probe colour) is recorded on
+            // the frame of the press and compared on the next frame, after navigation has applied the move.
+            // The focused item is kept fully visible while stepping (Dear ImGui drops the nav id of a gamepad
+            // move that starts outside the view); when the next step would clip it, focus moves to an invisible
+            // end-of-page anchor instead, which brings the rest of the page into view. While focus is in the
+            // content and it can still scroll down, the status-bar chips leave the D-pad order so Down keeps
+            // scrolling; at the end Down moves on to them as usual.
+            bool ring = false;
+            float ry0 = FLT_MAX, ry1 = -FLT_MAX;
+            for (int v = probe_vtx0; v < cdl->VtxBuffer.Size; ++v) {
+                const ImDrawVert& vx = cdl->VtxBuffer[v];
+                if (vx.col != probe_theme.focus_ring) continue;
+                ring = true;
+                ry0 = std::min(ry0, vx.pos.y);
+                ry1 = std::max(ry1, vx.pos.y);
+            }
+            const float to_local = ImGui::GetScrollY() - ImGui::GetWindowPos().y;
+            ry0 += to_local;
+            ry1 += to_local;
+            const bool focus_here = ImGui::IsWindowFocused();
+            const float scroll = ImGui::GetScrollY(), scroll_max = ImGui::GetScrollMaxY();
+            const float view_h = ImGui::GetWindowHeight();
+            const float step = Dp(t.row_min_height);
+            const float keep = ImGui::GetStyle().ItemSpacing.y;
+            ImGuiStorage* est = ImGui::GetStateStorage();
+            const ImGuiID k_dir = ImGui::GetID("##ui_kit_edge_dir"), k_y0 = ImGui::GetID("##ui_kit_edge_y0"),
+                          k_y1 = ImGui::GetID("##ui_kit_edge_y1"), k_anchor = ImGui::GetID("##ui_kit_edge_anchor");
+            if (appearing) {
+                est->SetInt(k_dir, 0);
+                est->SetBool(k_anchor, false);
+            }
+            bool to_anchor = state.status_up_unmoved;  // Up from a status chip found nothing visible to land on
+            state.status_up_unmoved = false;
+            const int pend = est->GetInt(k_dir, 0);
+            if (pend != 0) {
+                const bool same = ring && std::fabs(ry0 - est->GetFloat(k_y0, 0.0f)) < 0.5f &&
+                                  std::fabs(ry1 - est->GetFloat(k_y1, 0.0f)) < 0.5f;
+                if (focus_here && same) {
+                    float target = std::clamp(scroll + float(pend) * step, 0.0f, scroll_max);
+                    if (pend > 0 && target > ry0 - keep) {
+                        // The next step would push the focused item out of the top of the view.
+                        if (scroll < scroll_max - 0.5f) to_anchor = true;
+                        target = scroll;
+                    }
+                    if (pend < 0) target = std::max(target, std::min(scroll, ry1 + keep - view_h));
+                    if (target != scroll) ImGui::SetScrollY(target);
+                }
+                est->SetInt(k_dir, 0);
+            }
+            const bool nav_kbd = (io.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard) != 0;
+            int dir = 0;
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadDown, true) || (nav_kbd && ImGui::IsKeyPressed(ImGuiKey_DownArrow, true))) dir = 1;
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadUp, true) || (nav_kbd && ImGui::IsKeyPressed(ImGuiKey_UpArrow, true))) dir = -1;
+            if (dir != 0 && focus_here && ring && !blocked) {
+                est->SetInt(k_dir, dir);
+                est->SetFloat(k_y0, ry0);
+                est->SetFloat(k_y1, ry1);
+            }
+
+            // End-of-page anchor: navigable only while it is being focused or holds focus.
+            const bool anchor_nav = est->GetBool(k_anchor, false) || to_anchor;
+            const ImVec2 keep_cursor = ImGui::GetCursorScreenPos();
+            ImGui::PushItemFlag(ImGuiItemFlags_NoNav, !anchor_nav);
+            if (to_anchor) FocusNextItemHere();  // clears a nav id left on a status chip first
+            ImGui::InvisibleButton("##ui_kit_page_end", ImVec2(col_w, 1.0f));
+            const bool anchor_focused = ImGui::IsItemFocused();
+            ImGui::PopItemFlag();
+            ImGui::SetCursorScreenPos(keep_cursor);
+            est->SetBool(k_anchor, to_anchor || anchor_focused);
+            if (anchor_focused && scroll < scroll_max - 0.5f) ImGui::SetScrollY(scroll_max);
+
+            hold_status_chips = focus_here && (ring || anchor_focused) && scroll < scroll_max - 0.5f;
+
             // Bottom padding: last item + ItemSpacing + this + WindowPadding.y = kContentBottomDp.
             const float extra = Dp(kContentBottomDp) - Dp(kContentTopDp) - ImGui::GetStyle().ItemSpacing.y;
             ImGui::Dummy(ImVec2(1.0f, std::max(0.0f, extra)));
@@ -1016,6 +1143,7 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
     state.prev_active = state.active;
 
     // ---- Status bar ----------------------------------------------------------------------------------------
+    bool chip_focused = false;
     if (HasArea(L.footer)) {
         const ImVec4& fb = L.footer;
         const float fh = fb.w - fb.y;
@@ -1044,7 +1172,10 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
             const float w = ChipWidth(look, label, ChipHasIcon(Icon::Exit, false));
             rx -= w;
             ImVec4 r{};
+            if (hold_status_chips) ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
             if (Chip("##ui_kit_exit", ImVec2(rx, scy), w, sch, label, Icon::Exit, false, look, true, &r)) res.exit = true;
+            chip_focused = chip_focused || ImGui::IsItemFocused();
+            if (hold_status_chips) ImGui::PopItemFlag();
             rx -= Dp(kStatusGapDp);
         }
 
@@ -1090,11 +1221,27 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
         }
         if (dirty) {
             ImVec4 r{};
-            if (Chip("##ui_kit_save", ImVec2(lx, scy), save_w, sch, save_label, Icon::None, false, save_look, true, &r) &&
+            if (hold_status_chips) ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+            const bool save_pressed =
+                Chip("##ui_kit_save", ImVec2(lx, scy), save_w, sch, save_label, Icon::None, false, save_look, true, &r);
+            chip_focused = chip_focused || ImGui::IsItemFocused();
+            if (hold_status_chips) ImGui::PopItemFlag();
+            if (save_pressed &&
                 cb.on_save) {
                 cb.on_save();
             }
         }
+    }
+
+    // Up pressed on a status chip last frame and it is still focused: nothing focusable was in view above (the
+    // page is scrolled to non-focusable rows). The content hands focus to its end-of-page anchor next frame.
+    {
+        ImGuiStorage* rst = ImGui::GetStateStorage();
+        const ImGuiID k_up = ImGui::GetID("##ui_kit_status_up");
+        if (rst->GetBool(k_up, false) && chip_focused) state.status_up_unmoved = true;
+        const bool up = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadUp, true) ||
+                        ((io.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard) && ImGui::IsKeyPressed(ImGuiKey_UpArrow, true));
+        rst->SetBool(k_up, chip_focused && up && !blocked);
     }
 
     // ---- Centred title (after every switch of this frame, so it names the page being shown) ----------------

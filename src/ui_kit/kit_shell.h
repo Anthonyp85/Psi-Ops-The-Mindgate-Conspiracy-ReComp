@@ -153,6 +153,10 @@ struct ShellState {
     int search_cursor = 0;          // highlighted row of the search results list
     uint64_t index_signature = 0;   // page count + settings tables the index was built from
     int index_builds = 0;           // how many times the index was (re)built (diagnostics, tests)
+    // Quick find opened or used without the pointer (Back, D-pad, keys): the cursor row is highlighted and
+    // A / Enter pick it. False while it is operated with the mouse only (hover highlight).
+    bool palette_selecting = false;
+    bool status_up_unmoved = false;  // internal: Up on a status chip found no visible content item
 };
 
 // Rects are (x0, y0, x1, y1) in pixels. A zero-area rect means the region is absent.
