@@ -752,6 +752,7 @@ void Host::ReportPerf(bool final_report) {
 void Host::RenderFrame() {
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
+    if (cb_.before_new_frame) cb_.before_new_frame(ImGui::GetIO());  // after the backends, before NewFrame
     ImGui::NewFrame();
 
     const Clock::time_point now = Clock::now();

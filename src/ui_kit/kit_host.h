@@ -87,6 +87,10 @@ struct WindowRequest {
 struct Callbacks {
     // Build fonts, apply the style, create textures. Must be callable repeatedly.
     std::function<void(const SetupContext&)> setup;
+    // Called after the platform and renderer backends' NewFrame and before ImGui::NewFrame, every rendered
+    // frame. The place to adjust ImGuiIO backend flags (for example ui_kit::PadSyncBackendFlag) so they
+    // apply to this frame. May be null.
+    std::function<void(ImGuiIO&)> before_new_frame;
     // Build one ImGui frame. Called between ImGui::NewFrame and ImGui::Render.
     std::function<WindowRequest(const Frame&)> frame;
     // Polled while idle: return true to render another frame (gamepad activity, background work).
