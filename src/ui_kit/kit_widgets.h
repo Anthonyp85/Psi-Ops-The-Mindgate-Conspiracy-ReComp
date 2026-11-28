@@ -49,7 +49,9 @@ struct NavItem {
 int NavRail(const char* id, const NavItem* items, int count, int selected, float width_px);
 
 // Horizontal tab strip: a centred pill track with a sliding selection pill. Returns the clicked index or -1.
-int TabStrip(const char* id, const NavItem* items, int count, int selected);
+// tab_width_px > 0 makes every tab exactly that wide (the track is sized from it); 0 sizes tabs from the
+// widest label and shrinks them to fit the available width.
+int TabStrip(const char* id, const NavItem* items, int count, int selected, float tab_width_px = 0.0f);
 
 // ---- Page structure ---------------------------------------------------------------------------------
 
@@ -119,9 +121,11 @@ struct InfoBarAction {
     bool primary = false;
 };
 // Banner with title, message and up to three actions. Returns the index of the action clicked this frame,
-// or -1. When `dismissed` is non-null a close button is shown and sets it to true.
+// or -1. When `dismissed` is non-null a close button is shown and sets it to true. `progress` draws a bar
+// along the bottom inside the banner (following its enter animation): >= 0 determinate (0..1), -1
+// indeterminate, -2 (default) none.
 int InfoBar(const char* id, Severity severity, const char* title, const char* message,
-            const InfoBarAction* actions, int action_count, bool* dismissed = nullptr);
+            const InfoBarAction* actions, int action_count, bool* dismissed = nullptr, float progress = -2.0f);
 
 // ---- Input hints ------------------------------------------------------------------------------------
 
@@ -132,6 +136,9 @@ struct Hint {
 };
 // Row of button glyphs with captions, drawn as vector pills (no image assets). Glyph text follows `style`.
 void HintBar(const Hint* hints, int count, PadStyle style);
+// Size HintBar would occupy with the current theme and fonts (same layout code), without drawing anything
+// or submitting an item; use it to right-align a hint bar.
+ImVec2 HintBarSize(const Hint* hints, int count, PadStyle style);
 void KeyCap(const char* text);
 
 // ---- Text -------------------------------------------------------------------------------------------

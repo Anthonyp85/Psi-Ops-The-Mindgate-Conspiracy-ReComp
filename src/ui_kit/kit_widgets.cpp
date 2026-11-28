@@ -324,6 +324,11 @@ struct AdvCtx {
 };
 std::vector<AdvCtx> g_adv;
 
+// Keyboard / gamepad focus only counts as visible focus while Dear ImGui shows the navigation highlight.
+// Start-up nav init and programmatic focus (SetKeyboardFocusHere, search jumps) leave it hidden, and then no
+// widget may look focused: no row wash, no focus styling, no ring (draw::FocusRing checks the same flag).
+inline bool VisibleFocus(bool focused) { return focused && ImGui::GetIO().NavVisible; }
+
 void MarkRowFocus(bool focused) {
     if (g_row.active && focused) g_row.focus_within = true;
 }
@@ -484,7 +489,8 @@ void BeginRowImpl(const SettingMeta& meta, ImVec2 want, bool use_cache, bool seg
     if (place.divider) DrawRowDivider(dl, r.x0, r.x1, r.y0);
     const bool hovered = ImGui::IsMouseHoveringRect(a, b) &&
                          ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
-    const bool fw_prev = st->GetBool(Salt(r.id, kSaltFocusWithin), false);
+    // Last frame's focus-within, re-checked against this frame's highlight state.
+    const bool fw_prev = st->GetBool(Salt(r.id, kSaltFocusWithin), false) && ImGui::GetIO().NavVisible;
     const float wash = motion::Tween(Salt(r.id, kSaltWash), (hovered || fw_prev) ? 1.0f : 0.0f, t.dur_fast);
     const float pulse = motion::Pulse(Salt(r.id, kSaltPulse), hit, t.dur_slow * 5.0f);
     DrawRowWash(dl, ImVec2(a.x, a.y + (place.divider ? Hairline() : 0.0f)), b, wash, pulse);
@@ -507,7 +513,7 @@ void EndRowImpl() {
     RowCtx& r = g_row;
     if (!r.active) return;
     // The caller's single control is the last item of the group.
-    if (ImGui::IsItemFocused() || ImGui::IsItemActive()) r.focus_within = true;
+    if (VisibleFocus(ImGui::IsItemFocused()) || ImGui::IsItemActive()) r.focus_within = true;
     ImGui::EndGroup();
     ImGuiStorage* st = ImGui::GetStateStorage();
     if (r.measure) {
@@ -570,7 +576,7 @@ bool SegmentedImpl(const char* id, int* current, const char* const* labels, int 
         const ImGuiID iid = ImGui::GetItemID();
         const bool hov = ImGui::IsItemHovered();
         const bool foc = ImGui::IsItemFocused();
-        MarkRowFocus(foc || ImGui::IsItemActive());
+        MarkRowFocus(VisibleFocus(foc) || ImGui::IsItemActive());
         if (pressed && current && *current != i) {
             *current = i;
             changed = true;
@@ -640,7 +646,7 @@ bool SliderImpl(const char* id, V* v, V lo, V hi, const char* format, bool is_in
     const bool hov = ImGui::IsItemHovered();
     const bool act = ImGui::IsItemActive();
     const bool foc = ImGui::IsItemFocused();
-    MarkRowFocus(foc || act);
+    MarkRowFocus(VisibleFocus(foc) || act);
 
     // Mirror Dear ImGui's mapping (SliderBehaviorT) so the knob sits exactly under the mouse.
     const float value = float(*v);
@@ -709,7 +715,7 @@ bool IconButtonImpl(const char* id, Icon icon, const char* tooltip, float side) 
     const bool pressed = ImGui::InvisibleButton(id, ImVec2(side, side));
     const ImGuiID iid = ImGui::GetItemID();
     const bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive(), foc = ImGui::IsItemFocused();
-    MarkRowFocus(foc || act);
+    MarkRowFocus(VisibleFocus(foc) || act);
     const float hv = HoverTween(iid, hov), av = ActiveTween(iid, act);
     const float r = Dp(t.radius_sm);
     const ImVec2 b(p.x + side, p.y + side);
@@ -951,7 +957,7 @@ int NavRail(const char* id, const NavItem* items, int count, int selected, float
     return clicked;
 }
 
-int TabStrip(const char* id, const NavItem* items, int count, int selected) {
+int TabStrip(const char* id, const NavItem* items, int count, int selected, float tab_width_px) {
     if (!items || count <= 0) return -1;
     const Theme& t = T();
     ImGui::PushID(id);
@@ -972,9 +978,10 @@ int TabStrip(const char* id, const NavItem* items, int count, int selected) {
         if (icons && items[i].icon != Icon::None) w += isz + igap;
         widest = std::max(widest, w);
     }
-    float tab_w = std::max(Dp(96), std::ceil(widest + Dp(36)));
+    const bool fixed = tab_width_px > 0.0f;
+    float tab_w = fixed ? tab_width_px : std::max(Dp(96), std::ceil(widest + Dp(36)));
     float track_w = float(count) * tab_w + 2.0f * pad;
-    if (track_w > avail) {
+    if (!fixed && track_w > avail) {
         tab_w = std::floor((avail - 2.0f * pad) / float(count));
         track_w = float(count) * tab_w + 2.0f * pad;
     }
@@ -1194,7 +1201,7 @@ bool BeginAdvanced(const char* id, const char* label) {
         st->SetBool(aid, open);
     }
     const ImVec2 a(place.x0, place.y0 + (place.divider ? Hairline() : 0.0f)), b(place.x1, place.y0 + h);
-    DrawRowWash(dl, a, b, motion::Tween(Salt(hid, kSaltWash), (hov || foc) ? 1.0f : 0.0f, t.dur_fast), 0.0f);
+    DrawRowWash(dl, a, b, motion::Tween(Salt(hid, kSaltWash), (hov || VisibleFocus(foc)) ? 1.0f : 0.0f, t.dur_fast), 0.0f);
     const bool show = open;
     const ImU32 col = A(Mix(t.text_secondary, t.text_primary, HoverTween(hid, hov)));
     const float isz = Dp(13);
@@ -1282,7 +1289,7 @@ bool Toggle(const char* id, bool* value) {
     const bool pressed = ImGui::InvisibleButton(id, sz);
     const ImGuiID iid = ImGui::GetItemID();
     const bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive(), foc = ImGui::IsItemFocused();
-    MarkRowFocus(foc || act);
+    MarkRowFocus(VisibleFocus(foc) || act);
     if (pressed && value) *value = !*value;
     const bool on = value && *value;
 
@@ -1381,7 +1388,7 @@ bool BeginCombo(const char* id, const char* preview) {
     }
     if (!open) {
         const bool foc = ImGui::IsItemFocused();
-        MarkRowFocus(foc || ImGui::IsItemActive());
+        MarkRowFocus(VisibleFocus(foc) || ImGui::IsItemActive());
         if (foc) draw::FocusRing(dl, p, ImVec2(p.x + w, p.y + h), Dp(t.radius_sm));
         ImGui::PopID();
         return false;
@@ -1438,7 +1445,7 @@ bool Button(const char* label, ButtonKind kind, ImVec2 size_px, Icon icon) {
     const bool pressed = ImGui::InvisibleButton(label, ImVec2(w, h));
     const ImGuiID iid = ImGui::GetItemID();
     const bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive(), foc = ImGui::IsItemFocused();
-    MarkRowFocus(foc || act);
+    MarkRowFocus(VisibleFocus(foc) || act);
     const float hv = HoverTween(iid, hov), av = ActiveTween(iid, act);
 
     ImU32 base = 0, hover = 0, press = 0, border = 0, text = t.text_primary;
@@ -1516,7 +1523,7 @@ bool ChoiceCard(const char* id, const char* title, const char* subtitle, Icon ic
     const bool pressed = ImGui::InvisibleButton(id, ImVec2(w, h));
     const ImGuiID iid = ImGui::GetItemID();
     const bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive(), foc = ImGui::IsItemFocused();
-    MarkRowFocus(foc || act);
+    MarkRowFocus(VisibleFocus(foc) || act);
     const float hv = HoverTween(iid, hov), av = ActiveTween(iid, act);
     const float s = motion::Tween(Salt(iid, kSaltSelected), selected ? 1.0f : 0.0f, t.dur_normal);
     const ImVec2 b(p.x + w, p.y + h);
@@ -1597,7 +1604,7 @@ bool SearchBox(const char* id, char* buffer, size_t capacity, const char* hint) 
     ImGui::PopStyleVar(3);
     ImGui::PopStyleColor(int(sizeof(colors) / sizeof(colors[0])));
     const bool act = ImGui::IsItemActive(), foc = ImGui::IsItemFocused();
-    MarkRowFocus(foc || act);
+    MarkRowFocus(VisibleFocus(foc) || act);
     const ImVec2 b(p.x + w, p.y + h);
     if (sw) {
         const bool hov = ImGui::IsItemHovered();
@@ -1674,6 +1681,30 @@ void StatusText(Severity severity, const char* text) {
     ImGui::Dummy(ImVec2(lead + TextSize(f, text ? text : "").x, lh));
 }
 
+namespace {
+// Track plus determinate fill or indeterminate sweep in [a, b]. Shared by Progress and InfoBar.
+void ProgressBar(ImDrawList* dl, ImVec2 a, ImVec2 b, float fraction) {
+    const Theme& t = T();
+    const float bw = b.x - a.x;
+    const float r = (b.y - a.y) * 0.5f;
+    draw::Panel(dl, a, b, r, A(t.neutral[3]), 0);
+    if (fraction >= 0.0f) {
+        const float fw = bw * std::clamp(fraction, 0.0f, 1.0f);
+        if (fw >= 1.0f) draw::Panel(dl, a, ImVec2(a.x + std::max(fw, b.y - a.y), b.y), r, A(t.accent_bright), 0);
+    } else {
+        motion::RequestFrames(2);
+        const double period = 1.4;
+        // Phase offset by half a period so the frozen Settled clock (Time() == 0) shows the segment mid-track.
+        const float ph = float(std::fmod(motion::Time() + 0.5 * period, period) / period);
+        const float seg = bw * 0.32f;
+        const float x = a.x - seg + motion::Evaluate(motion::Ease::InOutSine, ph) * (bw + seg);
+        dl->PushClipRect(a, b, true);
+        draw::Panel(dl, ImVec2(x, a.y), ImVec2(x + seg, b.y), r, A(t.accent_bright), 0);
+        dl->PopClipRect();
+    }
+}
+}  // namespace
+
 void Progress(float fraction, const char* overlay, float width_px) {
     const Theme& t = T();
     ImFont* f = FontCaption();
@@ -1688,31 +1719,18 @@ void Progress(float fraction, const char* overlay, float width_px) {
     const float bw = std::max(Dp(24), w - tw - text_gap);
     const float by = Snap(p.y + (line_h - bar_h) * 0.5f);
     const ImVec2 a(p.x, by), b(p.x + bw, by + bar_h);
-    const float r = bar_h * 0.5f;
-    draw::Panel(dl, a, b, r, A(t.neutral[3]), 0);
-    if (fraction >= 0.0f) {
-        const float fw = bw * std::clamp(fraction, 0.0f, 1.0f);
-        if (fw >= 1.0f) draw::Panel(dl, a, ImVec2(a.x + std::max(fw, bar_h), b.y), r, A(t.accent_bright), 0);
-    } else {
-        motion::RequestFrames(2);
-        const double period = 1.4;
-        // Phase offset by half a period so the frozen Settled clock (Time() == 0) shows the segment mid-track.
-        const float ph = float(std::fmod(motion::Time() + 0.5 * period, period) / period);
-        const float seg = bw * 0.32f;
-        const float x = a.x - seg + motion::Evaluate(motion::Ease::InOutSine, ph) * (bw + seg);
-        dl->PushClipRect(a, b, true);
-        draw::Panel(dl, ImVec2(x, a.y), ImVec2(x + seg, b.y), r, A(t.accent_bright), 0);
-        dl->PopClipRect();
-    }
+    ProgressBar(dl, a, b, fraction);
     if (has_text) DrawText(dl, f, ImVec2(b.x + text_gap, p.y + (line_h - f->FontSize) * 0.5f), A(t.text_secondary), overlay);
     ImGui::Dummy(ImVec2(w, line_h));
 }
 
 int InfoBar(const char* id, Severity severity, const char* title, const char* message, const InfoBarAction* actions,
-            int action_count, bool* dismissed) {
+            int action_count, bool* dismissed, float progress) {
     const Theme& t = T();
     ImGui::PushID(id);
     const ImGuiID iid = ImGui::GetID("##info");
+    const bool has_bar = progress >= -1.0f;
+    const float bar_h = Dp(6), bar_gap = Dp(10);
     const Tone& tone = ToneOf(severity);
     const int n = actions ? std::clamp(action_count, 0, 3) : 0;
     const float w = AvailW();
@@ -1742,7 +1760,8 @@ int InfoBar(const char* id, Severity severity, const char* title, const char* me
     const float msg_h = has_msg ? TextSize(fb, message, nullptr, msg_w).y : 0.0f;
     const float block_h = title_h + (has_title && has_msg ? Dp(2) : 0.0f) + msg_h;
     const float body_h = std::max(block_h, inline_actions ? btn_h : 0.0f);
-    const float h = std::ceil(2.0f * pad + body_h + (!inline_actions && n > 0 ? Dp(10) + btn_h : 0.0f));
+    const float content_h = body_h + (!inline_actions && n > 0 ? Dp(10) + btn_h : 0.0f);
+    const float h = std::ceil(2.0f * pad + content_h + (has_bar ? bar_gap + bar_h : 0.0f));
 
     const ImVec2 origin(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
     const ImVec2 p(origin.x, origin.y + dy);
@@ -1763,7 +1782,8 @@ int InfoBar(const char* id, Severity severity, const char* title, const char* me
 
     int result = -1;
     float bx = inline_actions ? p.x + w - pad - close_w - total_bw : p.x + text_x;
-    const float bty = inline_actions ? p.y + (h - btn_h) * 0.5f : p.y + pad + block_h + Dp(10);
+    // Actions are centred on the text block (not on the whole bar, which may include the progress row).
+    const float bty = inline_actions ? p.y + pad + (body_h - btn_h) * 0.5f : p.y + pad + block_h + Dp(10);
     for (int i = 0; i < n; ++i) {
         ImGui::SetCursorScreenPos(ImVec2(Snap(bx), Snap(bty)));
         ImGui::PushID(i);
@@ -1775,9 +1795,15 @@ int InfoBar(const char* id, Severity severity, const char* title, const char* me
         bx += btn_w[i] + btn_gap;
     }
     if (dismissed) {
-        const float cy = inline_actions || n == 0 ? p.y + (h - close_side) * 0.5f : p.y + pad - Dp(5);
+        const float cy = inline_actions || n == 0 ? p.y + pad + (body_h - close_side) * 0.5f : p.y + pad - Dp(5);
         ImGui::SetCursorScreenPos(ImVec2(Snap(p.x + w - pad - close_side + Dp(6)), Snap(cy)));
         if (IconButtonImpl("##close", Icon::Close, nullptr, close_side)) *dismissed = true;
+    }
+    if (has_bar) {
+        // Along the bottom, aligned with the text column; drawn inside the fade and slide.
+        const float y = Snap(p.y + pad + content_h + bar_gap);
+        ProgressBar(dl, ImVec2(p.x + text_x, y), ImVec2(std::max(p.x + text_x + Dp(24), p.x + w - pad), y + bar_h),
+                    progress >= 0.0f ? std::min(progress, 1.0f) : -1.0f);
     }
     ImGui::PopStyleVar();
     ImGui::SetCursorScreenPos(origin);
@@ -1789,12 +1815,12 @@ int InfoBar(const char* id, Severity severity, const char* title, const char* me
 // =========================================================================================================
 // Input hints
 
-void HintBar(const Hint* hints, int count, PadStyle style) {
+namespace {
+// Lays out (and, when dl is non-null, draws at p) a hint bar; returns the size it occupies. HintBar and
+// HintBarSize both go through here so the measurement cannot drift from the drawing.
+ImVec2 HintBarLayout(ImDrawList* dl, ImVec2 p, const Hint* hints, int count, PadStyle style) {
     const Theme& t = T();
-    if (!hints || count <= 0) return;
-    ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* f = FontCaption();
-    const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
     const float ch = CapHeight();
     const float line_h = std::max(ch, f->FontSize);
     float x = p.x;
@@ -1803,17 +1829,29 @@ void HintBar(const Hint* hints, int count, PadStyle style) {
         char storage[4][16];
         const int nc = MapHint(hints[i].button, style, caps, storage, 4);
         for (int k = 0; k < nc; ++k) {
-            DrawCap(dl, ImVec2(Snap(x), Snap(p.y + (line_h - ch) * 0.5f)), caps[k]);
+            if (dl) DrawCap(dl, ImVec2(Snap(x), Snap(p.y + (line_h - ch) * 0.5f)), caps[k]);
             x += CapWidth(caps[k]) + (k + 1 < nc ? Dp(3) : 0.0f);
         }
         if (hints[i].label && *hints[i].label) {
             x += nc > 0 ? Dp(6) : 0.0f;
-            DrawText(dl, f, ImVec2(x, p.y + (line_h - f->FontSize) * 0.5f), A(t.text_secondary), hints[i].label);
+            if (dl) DrawText(dl, f, ImVec2(x, p.y + (line_h - f->FontSize) * 0.5f), A(t.text_secondary), hints[i].label);
             x += TextSize(f, hints[i].label).x;
         }
         if (i + 1 < count) x += Dp(14);
     }
-    ImGui::Dummy(ImVec2(std::max(1.0f, x - p.x), line_h));
+    return ImVec2(std::max(1.0f, x - p.x), line_h);
+}
+}  // namespace
+
+void HintBar(const Hint* hints, int count, PadStyle style) {
+    if (!hints || count <= 0) return;
+    const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
+    ImGui::Dummy(HintBarLayout(ImGui::GetWindowDrawList(), p, hints, count, style));
+}
+
+ImVec2 HintBarSize(const Hint* hints, int count, PadStyle style) {
+    if (!hints || count <= 0) return ImVec2(0.0f, 0.0f);
+    return HintBarLayout(nullptr, ImVec2(0.0f, 0.0f), hints, count, style);
 }
 
 void KeyCap(const char* text) {
