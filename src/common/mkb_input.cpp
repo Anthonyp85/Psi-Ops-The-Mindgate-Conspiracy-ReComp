@@ -2886,4 +2886,10 @@ void DrawOverlayUi(double fps) {
     }
 }
 
+// No launcher-kit rows yet: the launcher wraps this panel in a card and search skips it.
+const ui_kit::SettingMeta* ControlsPanelSettings(int* count) {
+    if (count) *count = 0;
+    return nullptr;
+}
+
 }  // namespace mkb

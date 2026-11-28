@@ -427,35 +427,51 @@ void DrawPlayPage(LauncherState& st, uk::PageContext& ctx) {
 
 // ---- Settings pages hosting the shared panels -------------------------------------------------------------------
 
-void DrawGraphicsPage(LauncherState& st) {
-    bool apply_unused = false;  // display changes apply when the game window opens
-    BeginPanelHost("##graphics_panel");
-    ui_common::DrawUpscalingGraphicsPanel(st.probe, false, st.settings_modified, apply_unused);
+// A panel that already draws launcher-kit cards and rows (it returns a setting table) is drawn straight into
+// the content column; one that still draws plain Dear ImGui widgets gets the glass card host.
+bool PanelUsesKit(const uk::SettingMeta* (*table)(int*)) {
+    int n = 0;
+    table(&n);
+    return n > 0;
+}
+
+template <typename DrawFn>
+void HostPanel(const char* id, const uk::SettingMeta* (*table)(int*), DrawFn&& draw) {
+    if (PanelUsesKit(table)) {
+        draw();
+        return;
+    }
+    BeginPanelHost(id);
+    draw();
     EndPanelHost();
+}
+
+void DrawGraphicsPage(LauncherState& st) {
+    HostPanel("##graphics_panel", ui_common::GraphicsPanelSettings, [&st] {
+        bool apply_unused = false;  // display changes apply when the game window opens
+        ui_common::DrawUpscalingGraphicsPanel(st.probe, false, st.settings_modified, apply_unused);
+    });
     DrawShaderCacheCard(st, kGraphicsRows[0], false);
 }
 
 void DrawDisplayPage(LauncherState& st) {
-    bool apply_unused = false;
-    BeginPanelHost("##display_panel");
-    ui_common::DrawDisplayGpuPanel(st.gpus, st.monitors, false, st.settings_modified, apply_unused);
-    EndPanelHost();
+    HostPanel("##display_panel", ui_common::DisplayPanelSettings, [&st] {
+        bool apply_unused = false;
+        ui_common::DrawDisplayGpuPanel(st.gpus, st.monitors, false, st.settings_modified, apply_unused);
+    });
 }
 
 void DrawAudioPage(LauncherState& st) {
-    BeginPanelHost("##audio_panel");
-    ui_common::DrawAudioPanel(st.settings_modified);
-    EndPanelHost();
+    HostPanel("##audio_panel", ui_common::AudioPanelSettings,
+              [&st] { ui_common::DrawAudioPanel(st.settings_modified); });
 }
 
 void DrawControlsPage(LauncherState& st) {
-    uk::SectionHeader("Mouse and keyboard");
-    BeginPanelHost("##mkb_panel");
-    mkb::DrawControlsSettingsPanel(false, &st.settings_modified);
-    EndPanelHost();
-    BeginPanelHost("##options_panel");
-    ui_common::DrawInGameControlsOptionsPanel(st.settings_modified);
-    EndPanelHost();
+    if (!PanelUsesKit(mkb::ControlsPanelSettings)) uk::SectionHeader("Mouse and keyboard");
+    HostPanel("##mkb_panel", mkb::ControlsPanelSettings,
+              [&st] { mkb::DrawControlsSettingsPanel(false, &st.settings_modified); });
+    HostPanel("##options_panel", ui_common::InGameControlsPanelSettings,
+              [&st] { ui_common::DrawInGameControlsOptionsPanel(st.settings_modified); });
 }
 
 void ApplyStagedUpdate(LauncherState& st, std::string& status_out) {
@@ -469,17 +485,16 @@ void ApplyStagedUpdate(LauncherState& st, std::string& status_out) {
 }
 
 void DrawToolsPage(LauncherState& st) {
-    BeginPanelHost("##updates_panel");
-    ui_common::DrawUpdatesDiagnosticsSection(st.upd_snap, true, st.ui_scale, st.settings_modified,
-                                             st.upd_manual_pending, st.tools_status,
-                                             [&st] { ApplyStagedUpdate(st, st.tools_status); });
-    ui_common::DrawToolsDiagnosticsPanel(st.probe, false, st.tools_status);
-    EndPanelHost();
+    HostPanel("##updates_panel", ui_common::ToolsPanelSettings, [&st] {
+        ui_common::DrawUpdatesDiagnosticsSection(st.upd_snap, true, st.ui_scale, st.settings_modified,
+                                                 st.upd_manual_pending, st.tools_status,
+                                                 [&st] { ApplyStagedUpdate(st, st.tools_status); });
+        ui_common::DrawToolsDiagnosticsPanel(st.probe, false, st.tools_status);
+    });
     DrawShaderCacheCard(st, kToolsRows[0], true);
-    uk::SectionHeader("Cheats and trainer (F2)");
-    BeginPanelHost("##cheats_panel");
-    ui_common::DrawCheatsPanel(st.ui_scale, st.settings_modified, &st.tools_status);
-    EndPanelHost();
+    if (!PanelUsesKit(ui_common::CheatsPanelSettings)) uk::SectionHeader("Cheats and trainer (F2)");
+    HostPanel("##cheats_panel", ui_common::CheatsPanelSettings,
+              [&st] { ui_common::DrawCheatsPanel(st.ui_scale, st.settings_modified, &st.tools_status); });
 }
 
 // ---- Update checker glue ----------------------------------------------------------------------------------------
@@ -683,18 +698,43 @@ std::vector<uk::PageDesc> BuildPages(LauncherState& st) {
         p.settings = rows;
         p.settings_count = n;
     };
+    // Each page's search table: this file's own rows plus the tables of the panels the page hosts. The merged
+    // tables live for the whole run because the shell keeps pointers into them.
+    static std::vector<uk::SettingMeta> merged[kPageCount];
+    auto add_rows = [](std::vector<uk::SettingMeta>& out, const uk::SettingMeta* rows, int n) {
+        for (int i = 0; rows && i < n; ++i) out.push_back(rows[i]);
+    };
+    auto add_panel = [&add_rows](std::vector<uk::SettingMeta>& out, const uk::SettingMeta* (*table)(int*)) {
+        int n = 0;
+        const uk::SettingMeta* rows = table(&n);
+        add_rows(out, rows, n);
+    };
+    for (auto& m : merged) m.clear();
+    add_rows(merged[kPagePlay], kPlayRows, Count(kPlayRows));
+    add_panel(merged[kPageGraphics], ui_common::GraphicsPanelSettings);
+    add_rows(merged[kPageGraphics], kGraphicsRows, Count(kGraphicsRows));
+    add_panel(merged[kPageDisplay], ui_common::DisplayPanelSettings);
+    add_panel(merged[kPageAudio], ui_common::AudioPanelSettings);
+    add_panel(merged[kPageControls], mkb::ControlsPanelSettings);
+    add_panel(merged[kPageControls], ui_common::InGameControlsPanelSettings);
+    add_panel(merged[kPageTools], ui_common::ToolsPanelSettings);
+    add_rows(merged[kPageTools], kToolsRows, Count(kToolsRows));
+    add_panel(merged[kPageTools], ui_common::CheatsPanelSettings);
+    auto rows_of = [](int page) { return merged[size_t(page)].empty() ? nullptr : merged[size_t(page)].data(); };
+    auto count_of = [](int page) { return int(merged[size_t(page)].size()); };
+
     set(kPagePlay, "play", "Play", "GAME", uk::Icon::Play, [&st](uk::PageContext& c) { DrawPlayPage(st, c); },
-        kPlayRows, Count(kPlayRows));
+        rows_of(kPagePlay), count_of(kPagePlay));
     set(kPageGraphics, "graphics", "Graphics", "PICTURE", uk::Icon::Sparkle,
-        [&st](uk::PageContext&) { DrawGraphicsPage(st); }, kGraphicsRows, Count(kGraphicsRows));
+        [&st](uk::PageContext&) { DrawGraphicsPage(st); }, rows_of(kPageGraphics), count_of(kPageGraphics));
     set(kPageDisplay, "display", "Display", "PICTURE", uk::Icon::Monitor,
-        [&st](uk::PageContext&) { DrawDisplayPage(st); }, nullptr, 0);
+        [&st](uk::PageContext&) { DrawDisplayPage(st); }, rows_of(kPageDisplay), count_of(kPageDisplay));
     set(kPageAudio, "audio", "Audio", "SOUND & INPUT", uk::Icon::Speaker,
-        [&st](uk::PageContext&) { DrawAudioPage(st); }, nullptr, 0);
+        [&st](uk::PageContext&) { DrawAudioPage(st); }, rows_of(kPageAudio), count_of(kPageAudio));
     set(kPageControls, "controls", "Controls", "SOUND & INPUT", uk::Icon::Gamepad,
-        [&st](uk::PageContext&) { DrawControlsPage(st); }, nullptr, 0);
+        [&st](uk::PageContext&) { DrawControlsPage(st); }, rows_of(kPageControls), count_of(kPageControls));
     set(kPageTools, "tools", "Tools", "SYSTEM", uk::Icon::Wrench, [&st](uk::PageContext&) { DrawToolsPage(st); },
-        kToolsRows, Count(kToolsRows));
+        rows_of(kPageTools), count_of(kPageTools));
     pages[kPagePlay].attention = [&st] { return !st.has_valid_game; };
     pages[kPageTools].attention = [&st] {
         return ui_common::ShouldShowUpdateBanner(st.upd_snap, ui_common::GetUpdatePrefs().dismissed_update_tag);

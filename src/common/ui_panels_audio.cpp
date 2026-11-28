@@ -73,4 +73,10 @@ void DrawAudioPanel(bool& dirty) {
     }
 }
 
+// No launcher-kit rows yet: the launcher wraps this panel in a card and search skips it.
+const ui_kit::SettingMeta* AudioPanelSettings(int* count) {
+    if (count) *count = 0;
+    return nullptr;
+}
+
 }  // namespace ui_common

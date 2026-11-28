@@ -332,4 +332,10 @@ void DrawCheatsPanel(float ui_scale, bool& dirty, std::string* out_status) {
     ImGui::PopStyleVar();
 }
 
+// No launcher-kit rows yet: the launcher wraps this panel in a card and search skips it.
+const ui_kit::SettingMeta* CheatsPanelSettings(int* count) {
+    if (count) *count = 0;
+    return nullptr;
+}
+
 }  // namespace ui_common

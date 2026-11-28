@@ -218,4 +218,10 @@ void DrawDisplayGpuPanel(const std::vector<app::GpuAdapterInfo>& gpus,
     }
 }
 
+// No launcher-kit rows yet: the launcher wraps this panel in a card and search skips it.
+const ui_kit::SettingMeta* DisplayPanelSettings(int* count) {
+    if (count) *count = 0;
+    return nullptr;
+}
+
 }  // namespace ui_common
