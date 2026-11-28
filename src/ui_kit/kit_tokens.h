@@ -55,7 +55,7 @@ struct Theme {
     // Surfaces
     ImU32 surface_base = 0;   // opaque fallback behind everything
     ImU32 glass = 0;          // translucent pane over the backdrop
-    ImU32 glass_strong = 0;   // more opaque pane (popups, focused cards)
+    ImU32 glass_strong = 0;   // more opaque pane (popups, title and status bars)
     ImU32 glass_subtle = 0;   // faint pane (hover wash, row background)
     ImU32 raised = 0;         // opaque raised control (buttons, inputs)
     ImU32 raised_hover = 0;

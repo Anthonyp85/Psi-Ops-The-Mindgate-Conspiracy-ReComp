@@ -48,5 +48,8 @@ bool AnySettingFocusPending();
 bool ConsumeSettingFocus(const char* setting_id);
 // Call once per frame from the shell to expire stale requests.
 void SearchNewFrame();
+// Drops a pending focus request. Call when the UI that would have consumed it goes away (launcher teardown),
+// so the request cannot leak into the next Dear ImGui context that uses the kit.
+void ClearSettingFocus();
 
 }  // namespace ui_kit

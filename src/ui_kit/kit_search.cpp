@@ -139,6 +139,8 @@ bool ConsumeSettingFocus(const char* setting_id) {
     return true;
 }
 
+void ClearSettingFocus() { g_focus = PendingFocus{}; }
+
 // The request stays pending on the frame it was made and the following frames until the eighth call.
 void SearchNewFrame() {
     if (!g_focus.active) return;

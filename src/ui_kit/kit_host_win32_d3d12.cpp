@@ -60,6 +60,27 @@ constexpr uint32_t kSettleFrames = 3;
 constexpr DWORD kIdleWaitMs = 100;
 constexpr DWORD kPadWaitMs = 16;
 constexpr uint32_t kPerfWindow = 120;
+// How long the loop keeps rendering after the last input while an item is hovered or focused: longer than
+// Dear ImGui's tooltip delays (0.30 s for the pointer, 0.40 s for keyboard / gamepad focus).
+constexpr double kTooltipSettleS = 0.6;
+// Dear ImGui's frame time while capturing (the same on every run).
+constexpr float kCaptureDeltaS = 1.0f / 60.0f;
+
+// DPI of the primary monitor as it is now. GetDpiForSystem reports the value from sign-in, which is stale
+// after the display scale was changed in the same session. shcore.dll is loaded at run time (no new import).
+UINT PrimaryMonitorDpi() {
+    UINT dpi = GetDpiForSystem();
+    if (HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        const auto fn =
+            reinterpret_cast<GetDpiForMonitorFn>(reinterpret_cast<void*>(GetProcAddress(shcore, "GetDpiForMonitor")));
+        UINT dx = 0, dy = 0;
+        const HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        if (fn && SUCCEEDED(fn(mon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx != 0) dpi = dx;
+        FreeLibrary(shcore);
+    }
+    return dpi;
+}
 
 // dwmapi.dll is loaded at run time so the executable gains no new import; these mirror the SDK values.
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;  // DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -183,6 +204,7 @@ private:
     float scale_ = 1.0f;
     bool quit_ = false;
     bool closed_by_os_ = false;
+    bool device_lost_ = false;  // Present reported a removed or reset device; the loop ends
     bool programmatic_destroy_ = false;
     UINT pending_dpi_ = 0;        // set by WM_DPICHANGED, consumed on the loop
     bool pending_resize_ = false;  // set by WM_SIZE once the swapchain exists
@@ -216,6 +238,9 @@ private:
     uint32_t frames_rendered_ = 0;
     bool seq_capture_ = false;
     bool seq_ok_ = true;
+    bool seq_done_ = false;
+    bool bmp_done_ = false;
+    bool capture_mode_ = false;  // a capture was requested: only the game's own input reaches Dear ImGui
 
     // Perf log accumulators (per kPerfWindow rendered frames) and totals.
     double perf_build_ms_ = 0.0;
@@ -468,7 +493,7 @@ bool Host::CreateWindowAndFrame() {
     }
     class_registered_ = true;
 
-    const UINT dpi = GetDpiForSystem();
+    const UINT dpi = PrimaryMonitorDpi();
     scale_ = AutoScale(dpi);
 
     DWORD style = 0;
@@ -629,8 +654,8 @@ bool Host::CreateDevice() {
     return true;
 }
 
-// Reads back the just-presented backbuffer (FLIP_DISCARD keeps it intact until the next present on every
-// driver we test) and writes it as a BMP. GPU is idle on entry.
+// Reads back the finished back buffer (in the PRESENT state, before it is presented) and writes it as a BMP.
+// GPU is idle on entry.
 bool Host::CaptureBackbuffer(ID3D12Resource* src, const fs::path& bmp_path) {
     D3D12_RESOURCE_DESC rd = src->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
@@ -725,7 +750,8 @@ void Host::Rebuild() {
     if (size_changed) ResizeSwapchain(cw, ch);
     scale_ = new_scale;
     if (cb_.setup) {
-        cb_.setup(SetupContext{ImGui::GetIO(), scale_, ImVec2(float(width_), float(height_)), textures_, false});
+        const ImVec2 size = ImVec2(float(width_), float(height_));
+        cb_.setup(SetupContext{ImGui::GetIO(), scale_, size, textures_, false, size});
     }
     ImGui_ImplDX12_CreateDeviceObjects();
     Log("kit host: rebuild -> scale %.2f, %ux%u", double(scale_), width_, height_);
@@ -752,7 +778,11 @@ void Host::ReportPerf(bool final_report) {
 void Host::RenderFrame() {
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
+    if (capture_mode_) ImGui::GetIO().SetAppAcceptingEvents(true);  // the game's callbacks may queue input
     if (cb_.before_new_frame) cb_.before_new_frame(ImGui::GetIO());  // after the backends, before NewFrame
+    // A capture must not depend on how long each frame took (key repeat, tooltip delays, caret blink).
+    const bool want_bmp = !cfg_.capture_bmp.empty() && !bmp_done_;
+    if (seq_capture_ || want_bmp) ImGui::GetIO().DeltaTime = kCaptureDeltaS;
     ImGui::NewFrame();
 
     const Clock::time_point now = Clock::now();
@@ -762,6 +792,7 @@ void Host::RenderFrame() {
     f.delta_s = frames_rendered_ == 0 ? 0.0 : std::chrono::duration<double>(now - t_last_frame_).count();
     f.scale = scale_;
     f.size_px = ImVec2(float(width_), float(height_));
+    f.display_size = f.size_px;  // client pixels are Dear ImGui display coordinates on this host
     f.textures = &textures_;
     f.native_window = hwnd_;
     t_last_frame_ = now;
@@ -769,6 +800,7 @@ void Host::RenderFrame() {
     const Clock::time_point t_build = Clock::now();
     WindowRequest req = cb_.frame ? cb_.frame(f) : WindowRequest{};
     ImGui::Render();
+    if (capture_mode_) ImGui::GetIO().SetAppAcceptingEvents(false);
     const Clock::time_point t_record = Clock::now();
 
     const uint32_t bi = swap_->GetCurrentBackBufferIndex();
@@ -797,8 +829,45 @@ void Host::RenderFrame() {
 
     ID3D12CommandList* lists[] = {cl_.Get()};
     queue_->ExecuteCommandLists(1, lists);
+
+    // Captures read the finished back buffer before it is presented: a flip-discard swap chain does not
+    // guarantee its contents afterwards. The sequence and the single BMP are independent; the loop ends when
+    // every requested capture is done.
+    const uint32_t frame_no = frames_rendered_ + 1;
+    const bool seq_now = seq_capture_ && !seq_done_;
+    const bool bmp_now = want_bmp && frame_no >= std::max<uint32_t>(1, cfg_.capture_after_frames);
+    if (seq_now || bmp_now) {
+        WaitGpu();
+        if (seq_now) {
+            const uint32_t index = frame_no - 1;
+            if (!CaptureBackbuffer(bb_[bi].Get(), SequenceFramePath(cfg_.capture_seq_dir, index))) {
+                if (seq_ok_) Log("kit host: sequence capture of frame %u failed", index);
+                seq_ok_ = false;
+            }
+            if (frame_no >= cfg_.capture_seq_frames) {
+                seq_done_ = true;
+                Log("kit host: captured %u-frame sequence (%ux%u, %s)", cfg_.capture_seq_frames, width_, height_,
+                    seq_ok_ ? "ok" : "failed");
+                if (cb_.on_captured) cb_.on_captured(cfg_.capture_seq_dir, int(width_), int(height_), seq_ok_);
+            }
+        }
+        if (bmp_now) {
+            const bool ok = CaptureBackbuffer(bb_[bi].Get(), cfg_.capture_bmp);
+            bmp_done_ = true;
+            Log("kit host: captured BMP (%ux%u, %s)", width_, height_, ok ? "ok" : "failed");
+            if (cb_.on_captured) cb_.on_captured(cfg_.capture_bmp, int(width_), int(height_), ok);
+        }
+    }
+
     const Clock::time_point t_present = Clock::now();
-    swap_->Present(1, 0);
+    const HRESULT present_hr = swap_->Present(1, 0);
+    if (present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET) {
+        // Driver update, GPU reset or adapter removal: nothing more can be drawn with this device.
+        Log("kit host: the graphics device was lost (Present 0x%08lX, reason 0x%08lX); closing the window",
+            (unsigned long)present_hr, (unsigned long)dev_->GetDeviceRemovedReason());
+        device_lost_ = true;
+        quit_ = true;
+    }
     WaitGpu();
     const Clock::time_point t_done = Clock::now();
 
@@ -808,25 +877,8 @@ void Host::RenderFrame() {
     perf_present_ms_ += Ms(t_done - t_present);
     if (++perf_frames_ >= kPerfWindow) ReportPerf(false);
 
-    // Captures read the buffer that was just presented.
-    if (seq_capture_) {
-        const uint32_t index = frames_rendered_ - 1;
-        if (!CaptureBackbuffer(bb_[bi].Get(), SequenceFramePath(cfg_.capture_seq_dir, index))) {
-            if (seq_ok_) Log("kit host: sequence capture of frame %u failed", index);
-            seq_ok_ = false;
-        }
-        if (frames_rendered_ >= cfg_.capture_seq_frames) {
-            Log("kit host: captured %u-frame sequence (%ux%u, %s)", cfg_.capture_seq_frames, width_, height_,
-                seq_ok_ ? "ok" : "failed");
-            if (cb_.on_captured) cb_.on_captured(cfg_.capture_seq_dir, int(width_), int(height_), seq_ok_);
-            quit_ = true;
-        }
-    } else if (!cfg_.capture_bmp.empty() && frames_rendered_ >= std::max<uint32_t>(1, cfg_.capture_after_frames)) {
-        const bool ok = CaptureBackbuffer(bb_[bi].Get(), cfg_.capture_bmp);
-        Log("kit host: captured BMP (%ux%u, %s)", width_, height_, ok ? "ok" : "failed");
-        if (cb_.on_captured) cb_.on_captured(cfg_.capture_bmp, int(width_), int(height_), ok);
-        quit_ = true;
-    }
+    const bool capture_requested = seq_capture_ || !cfg_.capture_bmp.empty();
+    if (capture_requested && (!seq_capture_ || seq_done_) && (cfg_.capture_bmp.empty() || bmp_done_)) quit_ = true;
 
     if (req.quit) quit_ = true;
     const bool minimize = req.minimize;
@@ -906,9 +958,13 @@ RunResult Host::Run(bool* closed_by_os) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    // A capture must not depend on where the mouse pointer happens to be (hover states would differ per run).
-    if (!cfg_.capture_bmp.empty() || (!cfg_.capture_seq_dir.empty() && cfg_.capture_seq_frames > 0)) {
+    // A capture must not depend on the desktop: where the pointer is or moves, which keys are down, when the
+    // window gains focus. While capturing, Dear ImGui accepts input events only inside the game's callbacks
+    // (the scripted pad), never from the window messages or the platform backend (see RenderFrame).
+    capture_mode_ = !cfg_.capture_bmp.empty() || (!cfg_.capture_seq_dir.empty() && cfg_.capture_seq_frames > 0);
+    if (capture_mode_) {
         io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+        io.SetAppAcceptingEvents(false);
     }
     win32_backend_ = ImGui_ImplWin32_Init(hwnd_);
     if (!win32_backend_) {
@@ -924,7 +980,10 @@ RunResult Host::Run(bool* closed_by_os) {
     }
 
     // The game builds fonts, applies its style and creates textures here.
-    if (cb_.setup) cb_.setup(SetupContext{io, scale_, ImVec2(float(width_), float(height_)), textures_, true});
+    if (cb_.setup) {
+        const ImVec2 size = ImVec2(float(width_), float(height_));
+        cb_.setup(SetupContext{io, scale_, size, textures_, true, size});
+    }
 
     ShowWindow(hwnd_, SW_SHOW);
     UpdateWindow(hwnd_);
@@ -938,6 +997,7 @@ RunResult Host::Run(bool* closed_by_os) {
     const bool capture_pending = seq_capture_ || !cfg_.capture_bmp.empty();
     const bool always = cfg_.always_render || capture_pending;
     uint32_t frames_since_activity = 0;
+    Clock::time_point t_activity = t_open_;
 
     while (!quit_) {
         uint32_t dispatched = 0;
@@ -967,8 +1027,15 @@ RunResult Host::Run(bool* closed_by_os) {
 
         const bool activity = dispatched > 0 || ImGui::IsAnyMouseDown() || io.WantTextInput ||
                               ui_kit::motion::AnyActive() || (cb_.needs_frame && cb_.needs_frame());
-        if (activity) frames_since_activity = 0;
-        if (!always && !activity && frames_since_activity >= kSettleFrames) {
+        if (activity) {
+            frames_since_activity = 0;
+            t_activity = Clock::now();
+        }
+        // Dear ImGui shows a tooltip only after its hover / focus delay has passed in rendered frames, so keep
+        // rendering for a short while after the last input while an item is hovered or holds visible focus.
+        const bool tooltip_wait = (ImGui::IsAnyItemHovered() || (io.NavVisible && ImGui::IsAnyItemFocused())) &&
+                                  std::chrono::duration<double>(Clock::now() - t_activity).count() < kTooltipSettleS;
+        if (!always && !activity && !tooltip_wait && frames_since_activity >= kSettleFrames) {
             const bool pad = cb_.pad_connected && cb_.pad_connected();
             MsgWaitForMultipleObjectsEx(0, nullptr, pad ? kPadWaitMs : kIdleWaitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             ++perf_idle_;
@@ -999,6 +1066,7 @@ RunResult Host::Run(bool* closed_by_os) {
     ImGui::DestroyContext(imgui_ctx_);
     imgui_ctx_ = nullptr;
     ImGui::SetCurrentContext(prev_imgui_ctx_);
+    ui_kit::motion::Reset();  // tween state is keyed by ImGuiIDs of the context just destroyed
     // 5. Every D3D object, so no swapchain or factory reference outlives the window.
     ShutdownD3D();
     // 6. DestroyWindow marked as programmatic (WM_DESTROY posts no WM_QUIT), drain WM_QUIT, unregister.
@@ -1006,7 +1074,7 @@ RunResult Host::Run(bool* closed_by_os) {
 
     Log("kit host: closed (%u frames, %s)", frames_rendered_, closed_by_os_ ? "closed by OS" : "UI request");
     if (closed_by_os) *closed_by_os = closed_by_os_;
-    return RunResult::Completed;
+    return device_lost_ ? RunResult::DeviceLost : RunResult::Completed;
 }
 
 }  // namespace

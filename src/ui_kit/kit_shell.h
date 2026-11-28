@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Launcher kit: shell. Draws the whole launcher frame around game-supplied pages: title bar (with a compact
 // Play chip), navigation (centred pill tab strip or grouped rail, one page registry), banners, page content,
-// search, and a slim status bar with status text, a Save chip, input hints and (without window buttons) an
-// Exit chip. The large Play button lives in the game's first page, not in the shell. Core tier (Dear ImGui
-// public API + standard library only).
+// search, and a slim status bar with status text, a Save chip, input hints and (without window buttons, or
+// while a gamepad is connected) an Exit chip. The large Play button lives in the game's first page, not in
+// the shell. Core tier (Dear ImGui public API + standard library only).
 //
 // The shell owns no game state. Everything it needs arrives through ShellConfig, PageDesc and
 // ShellCallbacks; everything it decides leaves through ShellResult.

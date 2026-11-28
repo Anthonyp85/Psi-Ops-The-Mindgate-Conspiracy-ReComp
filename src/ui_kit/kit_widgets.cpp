@@ -870,7 +870,7 @@ const GlyphRow kGlyphs[] = {
     {{"RT", "R2", nullptr},
      {{"RT", CapShape::Text}, {"R2", CapShape::Text}, {"ZR", CapShape::Text}, {"R2", CapShape::Text}, {"RT", CapShape::Text}}},
     {{"Start", "Menu", "Options"},
-     {{"MENU", CapShape::Text}, {"OPTIONS", CapShape::Text}, {"+", CapShape::Text}, {"MENU", CapShape::Text}, {"F5", CapShape::Text}}},
+     {{"MENU", CapShape::Text}, {"OPTIONS", CapShape::Text}, {"+", CapShape::Text}, {"MENU", CapShape::Text}, {"Enter", CapShape::Text}}},
     {{"Back", "View", "Select"},
      {{"VIEW", CapShape::Text}, {"CREATE", CapShape::Text}, {"-", CapShape::Text}, {"VIEW", CapShape::Text}, {"Ctrl+F", CapShape::Text}}},
 };
@@ -2203,9 +2203,11 @@ void TableRowSeparator() {
         // Column 0 has no outer padding unless the table has outer vertical borders: never start left of the
         // card's (or window's) content edge, where the row background starts too.
         const CardCtx* c = CurrentCard();
-        const float left_bound = c ? c->x0 + c->pad_x : ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMin().x;
+        const float win_x = ImGui::GetWindowPos().x, win_pad = ImGui::GetStyle().WindowPadding.x;
+        const float left_bound = c ? c->x0 + c->pad_x : win_x + win_pad - ImGui::GetScrollX();
         const float x0 = std::max(cell.x - pad.x, left_bound);
-        const float x1 = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+        // Right end: the card's edge, or without a card the window's padded edge.
+        const float x1 = c ? c->x1 : win_x + ImGui::GetWindowWidth() - win_pad;
         const float y = Snap(cell.y - pad.y);
         if (x1 <= x0) return;
         // The column clips to its own cell; the divider spans the row.

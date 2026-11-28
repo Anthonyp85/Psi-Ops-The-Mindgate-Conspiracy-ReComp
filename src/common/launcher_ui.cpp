@@ -444,12 +444,24 @@ bool RunLauncher(void* hinstance) {
     // Bakes the backdrop for the current theme and shell layout (ComputeShellLayout -> ChromeRects -> generated,
     // picture or plain image -> ComposeChrome -> one opaque texture). The new texture is created before the old
     // one is destroyed; both hosts allow this from setup and from a frame callback.
-    auto bake_backdrop = [&](uk::TextureBackend& textures, ImVec2 size_px, const lp::Look& look, bool report) {
+    auto bake_backdrop = [&](uk::TextureBackend& textures, ImVec2 size_px, ImVec2 display_size, const lp::Look& look,
+                             bool report) {
         const int w = std::max(1, int(size_px.x)), h = std::max(1, int(size_px.y));
         const uk::BackdropBlur blur = ToKitBlur(look.backdrop_blur);
-        const uk::ShellLayout sl = uk::ComputeShellLayout(size_px, theme, cfg);
+        // The shell lays out in display coordinates; the image is in pixels. They differ only where the
+        // framebuffer is denser than the window (a HiDPI compositor on Linux).
+        const ImVec2 disp = (display_size.x > 0.0f && display_size.y > 0.0f) ? display_size : size_px;
+        const uk::ShellLayout sl = uk::ComputeShellLayout(disp, theme, cfg);
         uk::ChromeRect rects[4];
         const int n = uk::ChromeRects(sl, theme, cfg, rects, 4);
+        const float px_x = float(w) / disp.x, px_y = float(h) / disp.y;
+        if (px_x != 1.0f || px_y != 1.0f) {
+            for (int i = 0; i < n; ++i) {
+                rects[i].a = ImVec2(std::round(rects[i].a.x * px_x), std::round(rects[i].a.y * px_y));
+                rects[i].b = ImVec2(std::round(rects[i].b.x * px_x), std::round(rects[i].b.y * px_y));
+                rects[i].rounding *= std::min(px_x, px_y);
+            }
+        }
         uk::ImageRGBA8 img;
         st.picture_error.clear();
         st.picture_badge.clear();
@@ -506,7 +518,8 @@ bool RunLauncher(void* hinstance) {
     //   accent / reduce motion -> brand accent, theme, ImGui style (and the motion config) + backdrop bake
     //   navigation             -> shell layout + backdrop bake (the baked bars follow the layout)
     //   background / picture / blur -> backdrop bake only
-    auto apply_look = [&](uk::TextureBackend& textures, ImVec2 size_px, float scale, const lp::Look& look, bool full) {
+    auto apply_look = [&](uk::TextureBackend& textures, ImVec2 size_px, ImVec2 display_size, float scale,
+                          const lp::Look& look, bool full) {
         const bool theme_change =
             full || !look_built || look.accent != applied_look.accent || look.reduced_motion != applied_look.reduced_motion;
         if (theme_change) {
@@ -522,7 +535,7 @@ bool RunLauncher(void* hinstance) {
             mc.reduced = look.reduced_motion;
             uk::motion::Configure(mc);
         }
-        bake_backdrop(textures, size_px, look, full && !look_built);
+        bake_backdrop(textures, size_px, display_size, look, full && !look_built);
         applied_look = look;
         look_built = true;
     };
@@ -544,7 +557,7 @@ bool RunLauncher(void* hinstance) {
             uk::motion::Reset();
             uk::motion::Configure(mc);
         }
-        apply_look(ctx.textures, ctx.size_px, ctx.scale, look, true);
+        apply_look(ctx.textures, ctx.size_px, ctx.display_size, ctx.scale, look, true);
         st.ui_scale = ctx.scale;
     };
     hcb.before_new_frame = [&](ImGuiIO& io) { uk::PadSyncBackendFlag(io, pad_connected()); };
@@ -557,7 +570,7 @@ bool RunLauncher(void* hinstance) {
         // no draw list of this frame refers to the old backdrop texture).
         if (st.look_rev != applied_rev && f.textures) {
             applied_rev = st.look_rev;
-            apply_look(*f.textures, f.size_px, f.scale, lp::EffectiveLook(st), false);
+            apply_look(*f.textures, f.size_px, f.display_size, f.scale, lp::EffectiveLook(st), false);
         }
         lp::BeginFrame(st);
 
@@ -648,6 +661,7 @@ bool RunLauncher(void* hinstance) {
         cfg.backdrop = nullptr;
         cfg.chrome_baked = false;
         uk::PadRelease(ImGui::GetIO());
+        uk::ClearSettingFocus();  // a search jump that was never consumed must not reach the in-game overlay
         mkb::CancelRebind();  // never carry a pending capture into the game window
         st.browser.Close();
     };
@@ -657,6 +671,7 @@ bool RunLauncher(void* hinstance) {
     uk::SetTheme(nullptr);
     uk::SetFonts(nullptr);
     if (rr == uk::host::RunResult::InitFailed) LOGE("launcher: window or renderer could not be created");
+    if (rr == uk::host::RunResult::DeviceLost) LOGE("launcher: the graphics device was lost; closing");
 
     bool launch_game = false;
     if (rr == uk::host::RunResult::Completed && st.request_play && !closed_by_os) {

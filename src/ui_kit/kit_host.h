@@ -43,6 +43,9 @@ struct Config {
 
     float clear_rgb[3] = {0.045f, 0.062f, 0.090f};
 
+    // Captures. While one is requested the host feeds Dear ImGui a fixed frame time and drops every input
+    // event from the window system (pointer, keyboard, focus): only input the game queues from its own
+    // callbacks, such as a scripted pad, reaches the UI, so two runs produce identical files.
     // Screenshot of the settled UI after `capture_after_frames` frames, then the loop ends.
     std::filesystem::path capture_bmp;
     uint32_t capture_after_frames = 4;
@@ -62,6 +65,10 @@ struct SetupContext {
     ImVec2 size_px;
     TextureBackend& textures;
     bool first;  // false on a rebuild (the host has already released the backend's font texture)
+    // Window size in Dear ImGui display coordinates: what the shell lays out in. Equal to size_px except where
+    // the framebuffer is denser than the window (a HiDPI compositor on Linux); bake textures at size_px and
+    // scale display-coordinate rects by size_px / display_size.
+    ImVec2 display_size{};
 };
 
 struct Frame {
@@ -70,6 +77,9 @@ struct Frame {
     double delta_s = 0.0;     // wall time since the previous rendered frame
     float scale = 1.0f;
     ImVec2 size_px{};
+    ImVec2 display_size{};    // see SetupContext::display_size
+    // Create and Destroy may be called from the frame callback. A texture that this frame's draw lists
+    // already reference must not be destroyed until the next frame: swap textures before drawing.
     TextureBackend* textures = nullptr;
     void* native_window = nullptr;  // HWND or SDL_Window*
 };
@@ -112,6 +122,7 @@ struct Callbacks {
 enum class RunResult : uint8_t {
     Completed,     // the loop ran and ended normally (UI request, OS close, or capture finished)
     InitFailed,    // window, device or renderer could not be created; nothing was shown
+    DeviceLost,    // the renderer stopped working after the window was shown; the loop ended early
 };
 
 // Runs the launcher window until the UI or the OS ends it. `native_instance` is the HINSTANCE on Windows

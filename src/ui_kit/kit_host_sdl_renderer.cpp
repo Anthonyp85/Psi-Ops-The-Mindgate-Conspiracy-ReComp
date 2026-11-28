@@ -439,17 +439,26 @@ bool IsNoiseEvent(Uint32 type) {
         case SDL_EVENT_JOYSTICK_HAT_MOTION:
         case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
         case SDL_EVENT_JOYSTICK_BUTTON_UP:
+        case SDL_EVENT_JOYSTICK_BATTERY_UPDATED:
+        case SDL_EVENT_JOYSTICK_UPDATE_COMPLETE:  // sent after every axis or sensor report
         case SDL_EVENT_GAMEPAD_AXIS_MOTION:
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         case SDL_EVENT_GAMEPAD_BUTTON_UP:
         case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
         case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
+        case SDL_EVENT_GAMEPAD_UPDATE_COMPLETE:
         case SDL_EVENT_SENSOR_UPDATE:
             return true;
         default:
             return false;
     }
 }
+
+// How long the loop keeps rendering after the last input while an item is hovered or focused: longer than
+// Dear ImGui's tooltip delays (0.30 s for the pointer, 0.40 s for keyboard / gamepad focus).
+constexpr double kTooltipSettleS = 0.6;
+// Dear ImGui's frame time while capturing (the same on every run).
+constexpr float kCaptureDeltaS = 1.0f / 60.0f;
 
 struct PerfAccum {
     double build_ms = 0.0;
@@ -501,13 +510,20 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
     const std::string ren_name = ren_name_c ? ren_name_c : "?";
 
     IMGUI_CHECKVERSION();
+    ImGuiContext* const prev_ctx = ImGui::GetCurrentContext();
     ImGuiContext* ctx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(ctx);  // CreateContext keeps an already current context current
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    // A capture must not depend on where the mouse pointer happens to be (hover states would differ per run).
-    if (!config.capture_bmp.empty() || (!config.capture_seq_dir.empty() && config.capture_seq_frames > 0)) {
+    // A capture must not depend on the desktop: where the pointer is or moves, which keys are down, when the
+    // window gains focus. While capturing, Dear ImGui accepts input events only inside the game's callbacks
+    // (the scripted pad), never from SDL events or the platform backend (see the frame loop).
+    const bool capture_mode =
+        !config.capture_bmp.empty() || (!config.capture_seq_dir.empty() && config.capture_seq_frames > 0);
+    if (capture_mode) {
         io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+        io.SetAppAcceptingEvents(false);
     }
     if (!ImGui_ImplSDL3_InitForSDLRenderer(win, ren)) {
         Logf(callbacks, "kit_host: ImGui_ImplSDL3_InitForSDLRenderer failed: %s", SDL_GetError());
@@ -528,6 +544,13 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
         if (!SDL_GetCurrentRenderOutputSize(ren, &w, &h)) SDL_GetWindowSizeInPixels(win, &w, &h);
         return ImVec2(float(w), float(h));
     };
+    // The window size in Dear ImGui display coordinates (the SDL3 backend sets DisplaySize from it). Smaller
+    // than the pixel size on a HiDPI compositor.
+    auto display_size = [&]() {
+        int w = 0, h = 0;
+        SDL_GetWindowSize(win, &w, &h);
+        return ImVec2(float(std::max(1, w)), float(std::max(1, h)));
+    };
     ImVec2 size_px = output_size();
     float display_scale = SDL_GetWindowDisplayScale(win);
 
@@ -538,7 +561,7 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
              double(scale));
         if (callbacks.on_opened) callbacks.on_opened(pw, ph, scale);
     }
-    if (callbacks.setup) callbacks.setup(SetupContext{io, scale, size_px, textures, true});
+    if (callbacks.setup) callbacks.setup(SetupContext{io, scale, size_px, textures, true, display_size()});
 
     // ---- Loop state ----
     const bool want_bmp = !config.capture_bmp.empty();
@@ -557,6 +580,7 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
 
     const Clock::time_point t_open = Clock::now();
     Clock::time_point t_prev_frame = t_open;
+    Clock::time_point t_activity = t_open;
     uint32_t rendered = 0;
     uint32_t idle_iters = 0;
     uint32_t frames_since_activity = 0;
@@ -610,7 +634,9 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
                 Logf(callbacks, "kit_host: rebuild for %dx%d px (display scale %.2f)", int(size_px.x),
                      int(size_px.y), double(display_scale));
                 ImGui_ImplSDLRenderer3_DestroyFontsTexture();
-                if (callbacks.setup) callbacks.setup(SetupContext{io, scale, size_px, textures, false});
+                if (callbacks.setup) {
+                    callbacks.setup(SetupContext{io, scale, size_px, textures, false, display_size()});
+                }
                 ImGui_ImplSDLRenderer3_CreateFontsTexture();
                 event_pending = true;
             }
@@ -629,8 +655,15 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
         if (!active && io.WantTextInput) active = true;
         if (!active && motion::AnyActive()) active = true;
         if (!active && callbacks.needs_frame && callbacks.needs_frame()) active = true;
-        if (active) frames_since_activity = 0;
-        const bool render = !minimized && (always || frames_since_activity < 3);
+        if (active) {
+            frames_since_activity = 0;
+            t_activity = Clock::now();
+        }
+        // Dear ImGui shows a tooltip only after its hover / focus delay has passed in rendered frames, so keep
+        // rendering for a short while after the last input while an item is hovered or holds visible focus.
+        const bool tooltip_wait = (ImGui::IsAnyItemHovered() || (io.NavVisible && ImGui::IsAnyItemFocused())) &&
+                                  std::chrono::duration<double>(Clock::now() - t_activity).count() < kTooltipSettleS;
+        const bool render = !minimized && (always || frames_since_activity < 3 || tooltip_wait);
 
         if (!render) {
             // Idle: sleep until input arrives. Every skipped frame saves a full-window CPU rasterisation on the
@@ -652,18 +685,23 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
         frame.delta_s = rendered == 0 ? 0.0 : std::chrono::duration<double>(t_frame - t_prev_frame).count();
         frame.scale = scale;
         frame.size_px = size_px;
+        frame.display_size = display_size();
         frame.textures = &textures;
         frame.native_window = win;
         t_prev_frame = t_frame;
 
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+        if (capture_mode) io.SetAppAcceptingEvents(true);  // the game's callbacks may queue input
         // Backend flags the game adjusts (HasGamepad, which the SDL3 backend clears every frame) must be set
         // after the backends' NewFrame and before ImGui::NewFrame to apply to this frame.
         if (callbacks.before_new_frame) callbacks.before_new_frame(io);
+        // A capture must not depend on how long each frame took (key repeat, tooltip delays, caret blink).
+        if (want_bmp || want_seq) io.DeltaTime = kCaptureDeltaS;
         ImGui::NewFrame();
         WindowRequest req = callbacks.frame ? callbacks.frame(frame) : WindowRequest{};
         ImGui::Render();
+        if (capture_mode) io.SetAppAcceptingEvents(false);
         const Clock::time_point t_built = Clock::now();
 
         // ---- Render ----
@@ -787,6 +825,7 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
     ImGui_ImplSDL3_Shutdown();
     blit.scratch.clear();  // ImGui-allocated (it may hold a former draw-list command buffer)
     ImGui::DestroyContext(ctx);
+    if (prev_ctx) ImGui::SetCurrentContext(prev_ctx);
     motion::Reset();  // tween state is keyed by ImGuiIDs of the context just destroyed
     if (hit_test_installed) SDL_SetWindowHitTest(win, nullptr, nullptr);
     // 4. Device, then window.

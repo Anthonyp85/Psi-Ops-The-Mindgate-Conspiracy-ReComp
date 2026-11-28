@@ -36,7 +36,7 @@ void GenerateBackdrop(const GameBrand& brand, const Theme& theme, int w, int h, 
 void PrepareUserBackdrop(const ImageRGBA8& src, const Theme& theme, int w, int h, BackdropBlur blur,
                          ImageRGBA8& out);
 
-// A fixed pane to bake into the backdrop (title bar, navigation rail, content well, status bar).
+// A fixed pane to bake into the backdrop (title bar, navigation rail, status bar).
 struct ChromeRect {
     ImVec2 a;
     ImVec2 b;
