@@ -67,7 +67,8 @@ void EndCard();
 // Collapsible block for rarely used settings. Closed by default; the open state lives in ImGui state storage
 // (not persisted to disk). A pending search focus request opens it and it stays open (see kit_search.h).
 // Call EndAdvanced only when BeginAdvanced returned true.
-bool BeginAdvanced(const char* id, const char* label = "Advanced");
+// count >= 0 renders the header as "label (count)".
+bool BeginAdvanced(const char* id, const char* label = "Advanced", int count = -1);
 void EndAdvanced();
 
 // ---- Setting rows -----------------------------------------------------------------------------------
@@ -85,6 +86,26 @@ bool SegmentedRow(const SettingMeta& meta, int* current, const char* const* labe
 bool SliderIntRow(const SettingMeta& meta, int* value, int lo, int hi, const char* format = "%d");
 bool SliderFloatRow(const SettingMeta& meta, float* value, float lo, float hi, const char* format = "%.2f");
 
+// Read-only rows. Both are focusable (the row itself takes keyboard / gamepad focus, shows the focus ring,
+// scrolls into view and consumes search requests like the other rows) and honour Compact density.
+// ValueRow: `value` in secondary text right-aligned in the control column (optional leading icon), cut with an
+// ellipsis to the column width; the tooltip shows `tooltip`, or the full value when it was cut.
+void ValueRow(const SettingMeta& meta, const char* value, Icon icon = Icon::None, const char* tooltip = nullptr);
+// StatusRow: a Badge in the control column.
+void StatusRow(const SettingMeta& meta, const char* badge_text, Severity severity);
+
+// Several kit controls in one row's control column (between BeginSettingRow and EndSettingRow): each control
+// is placed to the right of the previous one with an 8 dp gap and centred vertically on the row; the group is
+// right-aligned like a single control. Supported: Badge, Chip, StatusText, KeyCap, Button, IconButton, Toggle.
+void BeginRowControls();
+void EndRowControls();
+
+// Row geometry. RowControlWidth: width of the control column the current (inside a row) or next setting row
+// uses. CardInnerWidth: content width inside the current card after its padding, or the available width when
+// no card is open.
+float RowControlWidth();
+float CardInnerWidth();
+
 // ---- Controls ---------------------------------------------------------------------------------------
 
 bool Toggle(const char* id, bool* value);  // switch with an animated knob
@@ -101,6 +122,8 @@ void EndCombo();
 bool Button(const char* label, ButtonKind kind = ButtonKind::Secondary, ImVec2 size_px = ImVec2(0, 0),
             Icon icon = Icon::None);
 bool IconButton(const char* id, Icon icon, const char* tooltip = nullptr);
+// Size Button would use with size_px {0,0} (same measuring code).
+ImVec2 ButtonSize(const char* label, ButtonKind kind = ButtonKind::Secondary, Icon icon = Icon::None);
 
 // Large selectable tile (hardware presets, layout choice). Returns true when clicked.
 bool ChoiceCard(const char* id, const char* title, const char* subtitle, Icon icon, bool selected,
@@ -119,13 +142,17 @@ void Progress(float fraction, const char* overlay = nullptr, float width_px = 0.
 struct InfoBarAction {
     const char* label;
     bool primary = false;
+    bool disabled = false;  // drawn muted; cannot be clicked or focused
 };
 // Banner with title, message and up to three actions. Returns the index of the action clicked this frame,
 // or -1. When `dismissed` is non-null a close button is shown and sets it to true. `progress` draws a bar
 // along the bottom inside the banner (following its enter animation): >= 0 determinate (0..1), -1
-// indeterminate, -2 (default) none.
+// indeterminate, -2 (default) none. `tooltip` (for long text such as release notes) shows when the title /
+// message is hovered, or when the bar or one of its buttons has focus with navigation visible; the text block
+// then becomes focusable.
 int InfoBar(const char* id, Severity severity, const char* title, const char* message,
-            const InfoBarAction* actions, int action_count, bool* dismissed = nullptr, float progress = -2.0f);
+            const InfoBarAction* actions, int action_count, bool* dismissed = nullptr, float progress = -2.0f,
+            const char* tooltip = nullptr);
 
 // ---- Input hints ------------------------------------------------------------------------------------
 
@@ -140,6 +167,7 @@ void HintBar(const Hint* hints, int count, PadStyle style);
 // or submitting an item; use it to right-align a hint bar.
 ImVec2 HintBarSize(const Hint* hints, int count, PadStyle style);
 void KeyCap(const char* text);
+ImVec2 KeyCapSize(const char* text);  // size KeyCap occupies (same measuring code)
 
 // ---- Text -------------------------------------------------------------------------------------------
 
@@ -149,9 +177,17 @@ void TextCaption(const char* text);
 void TextTitle(const char* text);
 void IconText(Icon icon, const char* text);
 void TextWrappedSecondary(const char* text);
+void TextWrappedCaption(const char* text);  // caption font, secondary colour, wraps at the available width
 
 // Applies the kit look to ImGui::BeginTable-based content (header, row stripes, padding). Pair the calls.
+// On the Software tier the inner border lines are hidden (SDL's software renderer does not draw Dear ImGui's
+// thin lines reliably): draw row dividers with TableRowSeparator instead, on both tiers for a uniform look.
 void PushTableStyle();
 void PopTableStyle();
+// 1 px divider through draw::Fill. Inside a table, call it in the first column right after TableNextRow +
+// TableNextColumn (before the cell content): it draws along the top of the row across the table width and
+// submits nothing. Outside a table it draws across the current card (or available) width at the cursor and
+// takes 1 px of layout.
+void TableRowSeparator();
 
 }  // namespace ui_kit

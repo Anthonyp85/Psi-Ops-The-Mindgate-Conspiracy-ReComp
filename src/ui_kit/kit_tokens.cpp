@@ -378,6 +378,12 @@ void ApplyToImGuiStyle(const Theme& t, ImGuiStyle& style) {
     style.SelectableTextAlign = ImVec2(0.0f, 0.5f);
     style.DisplaySafeAreaPadding = v2(3, 3);
 
+    if (t.tier == RenderTier::Software) {
+        // SDL's software renderer drops part of Dear ImGui's texture-based anti-aliased lines (the first part of
+        // each thin horizontal line went missing); geometric anti-aliased lines render completely.
+        style.AntiAliasedLinesUseTex = false;
+    }
+
     ImVec4* c = style.Colors;
     auto set = [&](ImGuiCol idx, ImU32 col) { c[idx] = ImGui::ColorConvertU32ToFloat4(col); };
     const ImU32 none = WithAlpha(t.surface_base, 0.0f);

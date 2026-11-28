@@ -286,6 +286,59 @@ void TextEllipsis(ImDrawList* dl, ImFont* font, float font_size, ImVec2 pos, ImU
     dl->AddText(font, font_size, ImVec2(pos.x + (cut > text ? prefix_w : 0.0f), pos.y), color, ell);
 }
 
+void TextEllipsisLeft(ImDrawList* dl, ImFont* font, float font_size, ImVec2 pos, ImU32 color, const char* text,
+                      float max_width) {
+    if (!dl || !text || !*text) return;
+    if (!font) font = ImGui::GetFont();
+    if (font_size <= 0.0f) font_size = font->FontSize;
+    const char* end = text;
+    while (*end && *end != '\n') ++end;  // single line
+    if (font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, text, end).x <= max_width) {
+        dl->AddText(font, font_size, pos, color, text, end);
+        return;
+    }
+    const char* ell = font->FindGlyphNoFallback(ImWchar(0x2026)) ? "\xE2\x80\xA6" : "...";
+    const float ell_w = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, ell).x;
+    const float avail = max_width - ell_w;
+    if (avail <= 0.0f) {
+        if (ell_w <= max_width) dl->AddText(font, font_size, pos, color, ell);
+        return;
+    }
+    // Walk back from the end one code point at a time (continuation bytes are 10xxxxxx), keeping the longest
+    // suffix that fits. ImGui text has no kerning, so widths add up exactly.
+    const char* cut = end;
+    float w = 0.0f;
+    while (cut > text) {
+        const char* p = cut - 1;
+        while (p > text && (static_cast<unsigned char>(*p) & 0xC0u) == 0x80u) --p;
+        const float cw = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, p, cut).x;
+        if (w + cw > avail) break;
+        w += cw;
+        cut = p;
+    }
+    while (*cut == ' ' && cut < end) ++cut;  // no "… word"
+    dl->AddText(font, font_size, pos, color, ell);
+    if (cut < end) dl->AddText(font, font_size, ImVec2(pos.x + ell_w, pos.y), color, cut, end);
+}
+
+void ModalScrim(ImDrawList* dl) {
+    if (!dl) return;
+    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    dl->PushClipRect(ImVec2(0.0f, 0.0f), disp, false);
+    dl->AddRectFilled(ImVec2(0.0f, 0.0f), disp, T().overlay_scrim);
+    dl->PopClipRect();
+}
+
+void ModalPanel(ImDrawList* dl, ImVec2 a, ImVec2 b) {
+    if (!dl || b.x <= a.x || b.y <= a.y) return;
+    const Theme& t = T();
+    const float alpha = float(AlphaOf(t.glass_strong)) / 255.0f;
+    const ImU32 panel = Mix(t.surface_base | IM_COL32_A_MASK, t.glass_strong | IM_COL32_A_MASK, alpha);
+    const float radius = t.dp(t.radius_lg);
+    SoftShadow(dl, a, b, radius, t.dp(24), 0);
+    Panel(dl, a, b, radius, panel, t.border_strong, panel);
+}
+
 void Spinner(ImDrawList* dl, ImVec2 center, float radius, float thickness, ImU32 color) {
     if (!dl || radius <= 0.0f) return;
     motion::RequestFrames(2);

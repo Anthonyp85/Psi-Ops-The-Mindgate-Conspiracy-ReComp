@@ -63,6 +63,18 @@ void IconGlyph(ImDrawList* dl, ImVec2 pos, float size, Icon icon, ImU32 color);
 void TextEllipsis(ImDrawList* dl, ImFont* font, float font_size, ImVec2 pos, ImU32 color, const char* text,
                   float max_width);
 
+// Single line clipped from the LEFT with a leading ellipsis when it does not fit (for paths: the file name
+// stays visible). Cuts only on UTF-8 code point boundaries.
+void TextEllipsisLeft(ImDrawList* dl, ImFont* font, float font_size, ImVec2 pos, ImU32 color, const char* text,
+                      float max_width);
+
+// Modal surfaces. ModalScrim dims the whole display with Theme::overlay_scrim (one unrounded rect, drawn
+// outside the current clip rect). ModalPanel is the opaque strong pane a modal sits on: glass_strong
+// composited over surface_base, border_strong hairline, radius_lg, and a soft shadow (one strip on the
+// Software tier). Same look as the shell's quick-find panel and the file browser.
+void ModalScrim(ImDrawList* dl);
+void ModalPanel(ImDrawList* dl, ImVec2 a, ImVec2 b);
+
 // Indeterminate activity spinner (arc rotating with motion::Time()). Requests frames while visible.
 void Spinner(ImDrawList* dl, ImVec2 center, float radius, float thickness, ImU32 color);
 

@@ -74,6 +74,9 @@ enum : uint32_t {
     kSaltKnob,
     kSaltSelected,
     kSaltMark,
+    kSaltSegLast,
+    kSaltSegRedirect,
+    kSaltRowGroup,
 };
 
 float HoverTween(ImGuiID id, bool hovered) { return motion::Tween(Salt(id, kSaltHover), hovered ? 1.0f : 0.0f, T().dur_fast); }
@@ -313,6 +316,7 @@ struct RowCtx {
     bool scroll = false;
     bool measure = false;       // generic row: remember the control's size for next frame's alignment
     float gap_after = 0;
+    float cw = 0;               // control column width
 };
 RowCtx g_row;
 float g_last_row_end = -FLT_MAX;
@@ -331,6 +335,38 @@ inline bool VisibleFocus(bool focused) { return focused && ImGui::GetIO().NavVis
 
 void MarkRowFocus(bool focused) {
     if (g_row.active && focused) g_row.focus_within = true;
+}
+
+// Control column width of a row spanning [x0, x1] (the one formula every row uses).
+float ColumnWidthFor(float x0, float x1) {
+    const float inner = std::max(1.0f, x1 - x0 - 2.0f * RowPadX());
+    const float cw = std::clamp(0.42f * inner, Dp(240), Dp(380));
+    return std::min(cw, std::floor(inner * 0.6f));
+}
+
+// BeginRowControls / EndRowControls: kit controls call RowCtlPlace(size) before reading the cursor and
+// RowCtlAdvance(size) after their item, so they line up left to right, each centred on the row.
+struct RowCtlCtx {
+    bool active = false;
+    ImDrawList* dl = nullptr;
+    float x = 0, cy = 0;
+};
+RowCtlCtx g_rowctl;
+
+void RowCtlPlace(ImVec2 size) {
+    if (!g_rowctl.active || g_rowctl.dl != ImGui::GetWindowDrawList()) return;
+    ImGui::SetCursorScreenPos(ImVec2(Snap(g_rowctl.x), Snap(g_rowctl.cy - size.y * 0.5f)));
+}
+void RowCtlAdvance(ImVec2 size) {
+    if (!g_rowctl.active || g_rowctl.dl != ImGui::GetWindowDrawList()) return;
+    g_rowctl.x += size.x + Dp(8);
+}
+
+// Focus ring around a whole row (read-only rows, whose focusable item is the row itself).
+void RowFocusRing() {
+    const Theme& t = T();
+    draw::FocusRing(g_row.dl, ImVec2(g_row.x0 + Dp(4), g_row.y0 + Dp(2)), ImVec2(g_row.x1 - Dp(4), g_row.y0 + g_row.h - Dp(2)),
+                    Software() ? Dp(t.radius_sm) : Dp(t.radius_md));
 }
 
 // Where the next row-like block starts, whether it gets a divider, and its horizontal extent.
@@ -434,8 +470,8 @@ void BeginRowImpl(const SettingMeta& meta, ImVec2 want, bool use_cache, bool seg
     const bool compact = Compact();
     const float pad = RowPadX();
     const float inner_w = std::max(1.0f, r.x1 - r.x0 - 2.0f * pad);
-    float cw = std::clamp(0.42f * inner_w, Dp(240), Dp(380));
-    cw = std::min(cw, std::floor(inner_w * 0.6f));
+    const float cw = ColumnWidthFor(r.x0, r.x1);
+    r.cw = cw;
     const float col_gap = Dp(16);
     const bool below = segmented && !compact;
 
@@ -444,7 +480,10 @@ void BeginRowImpl(const SettingMeta& meta, ImVec2 want, bool use_cache, bool seg
     if (use_cache) {
         const float cw_prev = st->GetFloat(Salt(r.id, kSaltCtrlW), 0.0f);
         const float ch_prev = st->GetFloat(Salt(r.id, kSaltCtrlH), 0.0f);
-        if (cw_prev > 0.0f) ctrl_w = std::min(cw_prev, cw);
+        // A BeginRowControls group (seen last frame) may be wider than the column: keep it inside the row.
+        const bool group = st->GetBool(Salt(r.id, kSaltRowGroup), false);
+        const float limit = group ? std::max(cw, inner_w - Dp(160)) : cw;
+        if (cw_prev > 0.0f) ctrl_w = std::min(cw_prev, limit);
         if (ch_prev > 0.0f) ctrl_h = ch_prev;
     }
     if (below) ctrl_w = inner_w;
@@ -512,6 +551,7 @@ void BeginRowImpl(const SettingMeta& meta, ImVec2 want, bool use_cache, bool seg
 void EndRowImpl() {
     RowCtx& r = g_row;
     if (!r.active) return;
+    g_rowctl.active = false;  // an unclosed BeginRowControls ends with the row
     // The caller's single control is the last item of the group.
     if (VisibleFocus(ImGui::IsItemFocused()) || ImGui::IsItemActive()) r.focus_within = true;
     ImGui::EndGroup();
@@ -562,6 +602,25 @@ bool SegmentedImpl(const char* id, int* current, const char* const* labels, int 
         SelectionPill(dl, ImVec2(Snap(p.x + x), p.y + pad), ImVec2(Snap(p.x + x + seg_w), p.y + pad + seg_h), rs);
     }
 
+    // Focus entering from outside (D-pad / keys from the row above or below, Tab) lands on whichever segment
+    // is spatially nearest; it is redirected to the selected segment with SetKeyboardFocusHere. "From outside"
+    // = no segment of this control was focused last frame. While a redirect is pending, the ring and hover
+    // styling are shown on the selected segment, so the hand-over does not flash. A Left / Right press cancels
+    // a pending redirect (the user is moving on their own), and nothing happens without visible navigation
+    // (mouse clicks, programmatic focus) or while a mouse button is down.
+    ImGuiStorage* st = ImGui::GetStateStorage();
+    const ImGuiID last_key = Salt(gid, kSaltSegLast), redirect_key = Salt(gid, kSaltSegRedirect);
+    const int last_focused = st->GetInt(last_key, -1);
+    const bool valid_sel = sel >= 0 && sel < count;
+    const bool user_lr = ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_RightArrow) ||
+                         ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight);
+    bool redirect = valid_sel && !user_lr && st->GetInt(redirect_key, 0) != 0;
+    bool redirect_now = redirect;  // issue the request when the loop reaches the selected segment
+    bool redirect_issued = false;
+    int focused_now = -1;
+    ImVec2 ring_a[2], ring_b[2];   // [0] focused segment, [1] selected segment
+    bool have_ring[2] = {false, false};
+
     bool changed = false;
     for (int i = 0; i < count; ++i) {
         const float sx = Snap(p.x + pad + float(i) * (seg_w + gap));
@@ -570,18 +629,42 @@ bool SegmentedImpl(const char* id, int* current, const char* const* labels, int 
         if (g_row.active && g_row.want_focus && g_row.defer_focus && (i == sel || (sel < 0 && i == 0))) {
             ImGui::SetKeyboardFocusHere();
             g_row.want_focus = false;
+            redirect = redirect_now = false;  // the search hand-off already targets the selected segment
+        }
+        if (redirect_now && i == sel) {
+            ImGui::SetKeyboardFocusHere();
+            redirect_now = false;
+            redirect_issued = true;
         }
         ImGui::PushID(i);
         const bool pressed = ImGui::InvisibleButton("##s", ImVec2(std::max(1.0f, ex - sx), seg_h));
         const ImGuiID iid = ImGui::GetItemID();
-        const bool hov = ImGui::IsItemHovered();
+        const bool hov_raw = ImGui::IsItemHovered();
         const bool foc = ImGui::IsItemFocused();
+        if (foc) focused_now = i;
+        if (foc && valid_sel && i != sel && last_focused < 0 && !redirect && ImGui::GetIO().NavVisible &&
+            !ImGui::IsAnyMouseDown() && !user_lr) {
+            redirect = true;
+            if (sel > i) redirect_now = true;  // still ahead in this loop: redirect this frame
+        }
+        const bool masked = redirect && foc && i != sel;
+        const bool hov = hov_raw && !masked;
         MarkRowFocus(VisibleFocus(foc) || ImGui::IsItemActive());
         if (pressed && current && *current != i) {
             *current = i;
             changed = true;
         }
         const bool is_sel = i == sel;
+        if (foc) {
+            ring_a[0] = ImVec2(sx, p.y + pad);
+            ring_b[0] = ImVec2(ex, p.y + pad + seg_h);
+            have_ring[0] = true;
+        }
+        if (is_sel) {
+            ring_a[1] = ImVec2(sx, p.y + pad);
+            ring_b[1] = ImVec2(ex, p.y + pad + seg_h);
+            have_ring[1] = true;
+        }
         const float hv = HoverTween(iid, hov && !is_sel);
         if (hv > 0.001f) {
             draw::Panel(dl, ImVec2(sx, p.y + pad), ImVec2(ex, p.y + pad + seg_h), rs,
@@ -596,9 +679,14 @@ bool SegmentedImpl(const char* id, int* current, const char* const* labels, int 
         const ImU32 col = is_sel ? t.text_primary : Mix(t.text_secondary, t.text_primary, hv);
         const float ty = p.y + pad + (seg_h - f->FontSize) * 0.5f;
         DrawTextCentered(dl, f, sx + inner, ex - inner, ty, A(col), label);
-        if (foc) draw::FocusRing(dl, ImVec2(sx, p.y + pad), ImVec2(ex, p.y + pad + seg_h), rs);
         ImGui::PopID();
     }
+    if (focused_now >= 0) {
+        const int k = (redirect && have_ring[1]) ? 1 : 0;
+        if (have_ring[k]) draw::FocusRing(dl, ring_a[k], ring_b[k], rs);
+    }
+    st->SetInt(last_key, focused_now);
+    st->SetInt(redirect_key, (redirect && !redirect_issued && focused_now >= 0) ? 1 : 0);
     ImGui::SetCursorScreenPos(p);
     ImGui::Dummy(ImVec2(w, h));
     ImGui::PopID();
@@ -847,6 +935,47 @@ int MapHint(const char* button, PadStyle style, CapGlyph* out, char storage[][16
         s = e;
     }
     return n;
+}
+
+// Badge geometry and drawing, shared by Badge and StatusRow.
+ImVec2 BadgeSize(const char* text) {
+    return ImVec2(TextSize(FontCaptionStrong(), text ? text : "").x + 2.0f * Dp(8), Dp(20));
+}
+void DrawBadge(ImDrawList* dl, ImVec2 p, const char* text, Severity severity) {
+    const Tone& tone = ToneOf(severity);
+    ImFont* f = FontCaptionStrong();
+    const ImVec2 sz = BadgeSize(text);
+    draw::Panel(dl, p, ImVec2(p.x + sz.x, p.y + sz.y), sz.y * 0.5f, A(MulAlpha(tone.bg, 1.4f)), A(tone.border));
+    DrawText(dl, f, ImVec2(p.x + Dp(8), p.y + (sz.y - f->FontSize) * 0.5f), A(tone.fg), text ? text : "");
+}
+
+// Button geometry, shared by Button and ButtonSize.
+struct ButtonGeom {
+    ImFont* font;
+    const char* end;  // end of the visible label (before "##")
+    float tw, isz, igap, padx;
+    bool has_icon;
+    ImVec2 size;
+};
+ButtonGeom MeasureButton(const char* label, ButtonKind kind, ImVec2 size_px, Icon icon) {
+    const Theme& t = T();
+    ButtonGeom g{};
+    const bool cta = kind == ButtonKind::Cta;
+    g.font = FontStrong();
+    g.end = LabelEnd(label);
+    g.tw = TextSize(g.font, label, g.end).x;
+    g.has_icon = icon != Icon::None && HasIcons();
+    g.isz = Dp(16);
+    g.igap = (g.has_icon && g.tw > 0.0f) ? Dp(8) : 0.0f;
+    g.padx = cta ? Dp(22) : (Compact() ? Dp(10) : Dp(12));
+    float w = std::ceil(2.0f * g.padx + g.tw + (g.has_icon ? g.isz + g.igap : 0.0f));
+    float h = cta ? Dp(44) : Dp(t.control_height);
+    if (size_px.x > 0.0f) w = size_px.x;
+    else if (size_px.x < 0.0f) w = std::max(1.0f, AvailW() + size_px.x);
+    if (size_px.y > 0.0f) h = size_px.y;
+    else if (size_px.y < 0.0f) h = std::max(1.0f, ImGui::GetContentRegionAvail().y + size_px.y);
+    g.size = ImVec2(w, h);
+    return g;
 }
 
 }  // namespace
@@ -1172,7 +1301,12 @@ void EndCard() {
     ImGui::PopID();
 }
 
-bool BeginAdvanced(const char* id, const char* label) {
+bool BeginAdvanced(const char* id, const char* label, int count) {
+    char counted[128];
+    if (count >= 0) {
+        std::snprintf(counted, sizeof(counted), "%s (%d)", label ? label : "", count);
+        label = counted;
+    }
     const Theme& t = T();
     ImGui::PushID(id);
     const ImGuiID aid = ImGui::GetID("##adv");
@@ -1222,7 +1356,9 @@ bool BeginAdvanced(const char* id, const char* label) {
         ImGui::PopID();
         return false;
     }
-    const float alpha = motion::TweenFrom(fade, 0.0f, 1.0f, t.dur_normal);
+    // Start partly visible: the section reserves its full height on the first frame, so starting from 0 would
+    // flash an empty block. Settled / reduced motion return 1 at once.
+    const float alpha = motion::TweenFrom(fade, 0.4f, 1.0f, t.dur_normal);
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * alpha);
     g_adv.push_back(AdvCtx{aid});
     return true;
@@ -1278,15 +1414,82 @@ bool SliderFloatRow(const SettingMeta& meta, float* value, float lo, float hi, c
     return changed;
 }
 
+float RowControlWidth() {
+    if (g_row.active) return g_row.cw;
+    if (const CardCtx* c = CurrentCard()) return ColumnWidthFor(c->x0, c->x1);
+    const float x = ImGui::GetCursorScreenPos().x;
+    return ColumnWidthFor(x, x + ImGui::GetContentRegionAvail().x);
+}
+
+float CardInnerWidth() {
+    if (const CardCtx* c = CurrentCard()) return std::max(1.0f, c->x1 - c->x0 - 2.0f * c->pad_x);
+    return std::max(1.0f, ImGui::GetContentRegionAvail().x);
+}
+
+void BeginRowControls() {
+    if (!g_row.active) return;
+    ImGui::GetStateStorage()->SetBool(Salt(g_row.id, kSaltRowGroup), true);
+    g_rowctl.active = true;
+    g_rowctl.dl = ImGui::GetWindowDrawList();
+    g_rowctl.x = ImGui::GetCursorScreenPos().x;
+    g_rowctl.cy = g_row.y0 + g_row.h * 0.5f;
+}
+
+void EndRowControls() { g_rowctl.active = false; }
+
+void ValueRow(const SettingMeta& meta, const char* value, Icon icon, const char* tooltip) {
+    const Theme& t = T();
+    if (!value) value = "";
+    ImFont* f = FontBody();
+    const bool has_icon = HasIcons() && icon != Icon::None;
+    const float isz = Dp(16), lead = has_icon ? isz + Dp(8) : 0.0f;
+    const float full = TextSize(f, value).x;
+    const float w = std::max(1.0f, std::min(full + lead, RowControlWidth()));
+    const float h = std::max(f->FontSize, has_icon ? isz : 0.0f);
+    BeginRowImpl(meta, ImVec2(w, h), false, false, false);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
+    ImGui::InvisibleButton("##value", ImVec2(w, h));
+    const bool foc = ImGui::IsItemFocused();
+    MarkRowFocus(VisibleFocus(foc));
+    if (has_icon) draw::IconGlyph(dl, ImVec2(p.x, p.y + (h - isz) * 0.5f), isz, icon, A(t.text_secondary));
+    draw::TextEllipsis(dl, f, f->FontSize, ImVec2(p.x + lead, Snap(p.y + (h - f->FontSize) * 0.5f)), A(t.text_secondary),
+                       value, std::max(1.0f, w - lead));
+    const char* tip = (tooltip && *tooltip) ? tooltip : (full + lead > w + 0.5f ? value : nullptr);
+    if (tip && ImGui::BeginItemTooltip()) {
+        ImGui::PushTextWrapPos(Dp(420));
+        ImGui::TextUnformatted(tip);
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+    if (foc) RowFocusRing();
+    EndRowImpl();
+}
+
+void StatusRow(const SettingMeta& meta, const char* badge_text, Severity severity) {
+    const bool has_badge = badge_text && *badge_text;
+    const ImVec2 sz = has_badge ? BadgeSize(badge_text) : ImVec2(1.0f, Dp(20));
+    BeginRowImpl(meta, sz, false, false, false);
+    const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
+    ImGui::InvisibleButton("##status", sz);
+    const bool foc = ImGui::IsItemFocused();
+    MarkRowFocus(VisibleFocus(foc));
+    if (has_badge) DrawBadge(ImGui::GetWindowDrawList(), p, badge_text, severity);
+    if (foc) RowFocusRing();
+    EndRowImpl();
+}
+
 // =========================================================================================================
 // Controls
 
 bool Toggle(const char* id, bool* value) {
     const Theme& t = T();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
     const ImVec2 sz(Dp(40), Dp(22));
+    RowCtlPlace(sz);
+    const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
     const bool pressed = ImGui::InvisibleButton(id, sz);
+    RowCtlAdvance(sz);
     const ImGuiID iid = ImGui::GetItemID();
     const bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive(), foc = ImGui::IsItemFocused();
     MarkRowFocus(VisibleFocus(foc) || act);
@@ -1426,23 +1629,18 @@ bool Button(const char* label, ButtonKind kind, ImVec2 size_px, Icon icon) {
     const Theme& t = T();
     if (!label) label = "";
     const bool cta = kind == ButtonKind::Cta;
-    ImFont* f = FontStrong();
-    const char* end = LabelEnd(label);
-    const float tw = TextSize(f, label, end).x;
-    const bool has_icon = icon != Icon::None && HasIcons();
-    const float isz = Dp(16);
-    const float igap = (has_icon && tw > 0.0f) ? Dp(8) : 0.0f;
-    const float padx = cta ? Dp(22) : (Compact() ? Dp(10) : Dp(12));
-    float w = std::ceil(2.0f * padx + tw + (has_icon ? isz + igap : 0.0f));
-    float h = cta ? Dp(44) : Dp(t.control_height);
-    if (size_px.x > 0.0f) w = size_px.x;
-    else if (size_px.x < 0.0f) w = std::max(1.0f, AvailW() + size_px.x);
-    if (size_px.y > 0.0f) h = size_px.y;
-    else if (size_px.y < 0.0f) h = std::max(1.0f, ImGui::GetContentRegionAvail().y + size_px.y);
+    const ButtonGeom g = MeasureButton(label, kind, size_px, icon);
+    ImFont* f = g.font;
+    const char* end = g.end;
+    const float tw = g.tw, isz = g.isz, igap = g.igap, padx = g.padx;
+    const bool has_icon = g.has_icon;
+    const float w = g.size.x, h = g.size.y;
 
+    RowCtlPlace(g.size);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
     const bool pressed = ImGui::InvisibleButton(label, ImVec2(w, h));
+    RowCtlAdvance(g.size);
     const ImGuiID iid = ImGui::GetItemID();
     const bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive(), foc = ImGui::IsItemFocused();
     MarkRowFocus(VisibleFocus(foc) || act);
@@ -1501,7 +1699,15 @@ bool Button(const char* label, ButtonKind kind, ImVec2 size_px, Icon icon) {
 }
 
 bool IconButton(const char* id, Icon icon, const char* tooltip) {
-    return IconButtonImpl(id, icon, tooltip, Dp(T().control_height));
+    const float side = Dp(T().control_height);
+    RowCtlPlace(ImVec2(side, side));
+    const bool pressed = IconButtonImpl(id, icon, tooltip, side);
+    RowCtlAdvance(ImVec2(side, side));
+    return pressed;
+}
+
+ImVec2 ButtonSize(const char* label, ButtonKind kind, Icon icon) {
+    return MeasureButton(label ? label : "", kind, ImVec2(0, 0), icon).size;
 }
 
 bool ChoiceCard(const char* id, const char* title, const char* subtitle, Icon icon, bool selected, ImVec2 size_px) {
@@ -1630,15 +1836,12 @@ bool SearchBox(const char* id, char* buffer, size_t capacity, const char* hint) 
 // Status
 
 void Badge(const char* text, Severity severity) {
-    const Tone& tone = ToneOf(severity);
-    ImFont* f = FontCaptionStrong();
-    const float h = Dp(20), padx = Dp(8);
-    const float w = TextSize(f, text ? text : "").x + 2.0f * padx;
-    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 sz = BadgeSize(text);
+    RowCtlPlace(sz);
     const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
-    draw::Panel(dl, p, ImVec2(p.x + w, p.y + h), h * 0.5f, A(MulAlpha(tone.bg, 1.4f)), A(tone.border));
-    DrawText(dl, f, ImVec2(p.x + padx, p.y + (h - f->FontSize) * 0.5f), A(tone.fg), text ? text : "");
-    ImGui::Dummy(ImVec2(w, h));
+    DrawBadge(ImGui::GetWindowDrawList(), p, text, severity);
+    ImGui::Dummy(sz);
+    RowCtlAdvance(sz);
 }
 
 void Chip(const char* text, Icon icon) {
@@ -1647,6 +1850,7 @@ void Chip(const char* text, Icon icon) {
     const float h = Dp(24), padx = Dp(10), isz = Dp(13);
     const bool has_icon = HasIcons() && icon != Icon::None;
     const float w = TextSize(f, text ? text : "").x + 2.0f * padx + (has_icon ? isz + Dp(6) : 0.0f);
+    RowCtlPlace(ImVec2(w, h));
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
     draw::Panel(dl, p, ImVec2(p.x + w, p.y + h), h * 0.5f, 0, A(t.border_strong));
@@ -1657,6 +1861,7 @@ void Chip(const char* text, Icon icon) {
     }
     DrawText(dl, f, ImVec2(x, p.y + (h - f->FontSize) * 0.5f), A(t.text_secondary), text ? text : "");
     ImGui::Dummy(ImVec2(w, h));
+    RowCtlAdvance(ImVec2(w, h));
 }
 
 void StatusText(Severity severity, const char* text) {
@@ -1664,8 +1869,11 @@ void StatusText(Severity severity, const char* text) {
     ImFont* f = FontBody();
     const ImU32 col = severity == Severity::Neutral ? t.text_secondary : ToneOf(severity).fg;
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
     const float lh = f->FontSize;
+    const float lead_pre = HasIcons() ? Dp(16) + Dp(6) : 2.0f * Dp(3.5f) + Dp(7);
+    const ImVec2 size_pre(lead_pre + TextSize(f, text ? text : "").x, lh);
+    RowCtlPlace(size_pre);
+    const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
     float lead;
     if (HasIcons()) {
         const float isz = Dp(16);
@@ -1679,6 +1887,7 @@ void StatusText(Severity severity, const char* text) {
     }
     DrawText(dl, f, ImVec2(p.x + lead, p.y), A(col), text ? text : "");
     ImGui::Dummy(ImVec2(lead + TextSize(f, text ? text : "").x, lh));
+    RowCtlAdvance(size_pre);
 }
 
 namespace {
@@ -1725,7 +1934,7 @@ void Progress(float fraction, const char* overlay, float width_px) {
 }
 
 int InfoBar(const char* id, Severity severity, const char* title, const char* message, const InfoBarAction* actions,
-            int action_count, bool* dismissed, float progress) {
+            int action_count, bool* dismissed, float progress, const char* tooltip) {
     const Theme& t = T();
     ImGui::PushID(id);
     const ImGuiID iid = ImGui::GetID("##info");
@@ -1780,6 +1989,17 @@ int InfoBar(const char* id, Severity severity, const char* title, const char* me
                  nullptr, msg_w);
     }
 
+    // With a tooltip the text block is a focusable item, so gamepad users can reach the long text too.
+    const bool has_tip = tooltip && *tooltip;
+    bool show_tip = false;
+    if (has_tip) {
+        ImGui::SetCursorScreenPos(ImVec2(Snap(p.x + text_x), Snap(by)));
+        ImGui::InvisibleButton("##tip", ImVec2(std::max(1.0f, msg_w), std::max(1.0f, block_h)));
+        const bool tip_focus = VisibleFocus(ImGui::IsItemFocused());
+        show_tip = tip_focus || ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
+        if (tip_focus) draw::FocusRing(dl, p, ImVec2(p.x + w, p.y + h), r);
+    }
+
     int result = -1;
     float bx = inline_actions ? p.x + w - pad - close_w - total_bw : p.x + text_x;
     // Actions are centred on the text block (not on the whole bar, which may include the progress row).
@@ -1787,9 +2007,20 @@ int InfoBar(const char* id, Severity severity, const char* title, const char* me
     for (int i = 0; i < n; ++i) {
         ImGui::SetCursorScreenPos(ImVec2(Snap(bx), Snap(bty)));
         ImGui::PushID(i);
+        const bool off = actions[i].disabled;
+        if (off) {
+            ImGui::BeginDisabled();
+            ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+        }
         if (Button(actions[i].label ? actions[i].label : "", actions[i].primary ? ButtonKind::Primary : ButtonKind::Secondary,
-                   ImVec2(btn_w[i], btn_h))) {
+                   ImVec2(btn_w[i], btn_h)) &&
+            !off) {
             result = i;
+        }
+        if (VisibleFocus(ImGui::IsItemFocused())) show_tip = show_tip || has_tip;
+        if (off) {
+            ImGui::PopItemFlag();
+            ImGui::EndDisabled();
         }
         ImGui::PopID();
         bx += btn_w[i] + btn_gap;
@@ -1798,6 +2029,7 @@ int InfoBar(const char* id, Severity severity, const char* title, const char* me
         const float cy = inline_actions || n == 0 ? p.y + pad + (body_h - close_side) * 0.5f : p.y + pad - Dp(5);
         ImGui::SetCursorScreenPos(ImVec2(Snap(p.x + w - pad - close_side + Dp(6)), Snap(cy)));
         if (IconButtonImpl("##close", Icon::Close, nullptr, close_side)) *dismissed = true;
+        if (VisibleFocus(ImGui::IsItemFocused())) show_tip = show_tip || has_tip;
     }
     if (has_bar) {
         // Along the bottom, aligned with the text column; drawn inside the fade and slide.
@@ -1806,6 +2038,13 @@ int InfoBar(const char* id, Severity severity, const char* title, const char* me
                     progress >= 0.0f ? std::min(progress, 1.0f) : -1.0f);
     }
     ImGui::PopStyleVar();
+    if (show_tip) {
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(Dp(420));
+        ImGui::TextUnformatted(tooltip);
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
     ImGui::SetCursorScreenPos(origin);
     ImGui::Dummy(ImVec2(w, h));
     ImGui::PopID();
@@ -1856,9 +2095,17 @@ ImVec2 HintBarSize(const Hint* hints, int count, PadStyle style) {
 
 void KeyCap(const char* text) {
     const CapGlyph g{text ? text : "", CapShape::Text};
+    const ImVec2 sz(CapWidth(g), CapHeight());
+    RowCtlPlace(sz);
     const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
     DrawCap(ImGui::GetWindowDrawList(), p, g);
-    ImGui::Dummy(ImVec2(CapWidth(g), CapHeight()));
+    ImGui::Dummy(sz);
+    RowCtlAdvance(sz);
+}
+
+ImVec2 KeyCapSize(const char* text) {
+    const CapGlyph g{text ? text : "", CapShape::Text};
+    return ImVec2(CapWidth(g), CapHeight());
 }
 
 // =========================================================================================================
@@ -1904,6 +2151,18 @@ void TextWrappedSecondary(const char* text) {
     ImGui::PopFont();
 }
 
+void TextWrappedCaption(const char* text) {
+    float wrap_local = 0.0f;
+    if (const CardCtx* c = CurrentCard()) wrap_local = c->x1 - c->pad_x - ImGui::GetWindowPos().x + ImGui::GetScrollX();
+    ImGui::PushFont(FontCaption());
+    ImGui::PushStyleColor(ImGuiCol_Text, T().text_secondary);
+    ImGui::PushTextWrapPos(wrap_local);
+    ImGui::TextUnformatted(text ? text : "");
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+}
+
 namespace {
 constexpr int kTableColors = 6;
 constexpr int kTableVars = 3;
@@ -1913,7 +2172,8 @@ void PushTableStyle() {
     const Theme& t = T();
     ImGui::PushStyleColor(ImGuiCol_TableHeaderBg, Software() ? Mix(t.glass, t.neutral[0], 0.35f) : WithAlpha(t.neutral[0], 0.35f));
     ImGui::PushStyleColor(ImGuiCol_TableBorderStrong, t.border_strong);
-    ImGui::PushStyleColor(ImGuiCol_TableBorderLight, t.divider);
+    // Software tier: no inner border lines (use TableRowSeparator).
+    ImGui::PushStyleColor(ImGuiCol_TableBorderLight, Software() ? WithAlpha(t.divider, 0.0f) : t.divider);
     ImGui::PushStyleColor(ImGuiCol_TableRowBg, WithAlpha(t.glass_subtle, 0.0f));
     ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, Software() ? t.glass_subtle : MulAlpha(t.glass_subtle, 0.8f));
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, t.glass_subtle);
@@ -1927,6 +2187,35 @@ void PushTableStyle() {
 void PopTableStyle() {
     ImGui::PopStyleVar(kTableVars);
     ImGui::PopStyleColor(kTableColors);
+}
+
+void TableRowSeparator() {
+    const Theme& t = T();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float hl = Hairline();
+    const ImU32 col = A(t.divider);
+    if (ImGui::TableGetColumnCount() > 0) {
+        // First column, before the cell content: the cursor sits one cell padding inside the row.
+        const ImVec2 cell = ImGui::GetCursorScreenPos();
+        const ImVec2 pad = ImGui::GetStyle().CellPadding;
+        // Column 0 has no outer padding unless the table has outer vertical borders: never start left of the
+        // card's (or window's) content edge, where the row background starts too.
+        const CardCtx* c = CurrentCard();
+        const float left_bound = c ? c->x0 + c->pad_x : ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMin().x;
+        const float x0 = std::max(cell.x - pad.x, left_bound);
+        const float x1 = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+        const float y = Snap(cell.y - pad.y);
+        if (x1 <= x0) return;
+        // The column clips to its own cell; the divider spans the row.
+        dl->PushClipRect(ImVec2(x0, y - 1.0f), ImVec2(x1, y + hl + 1.0f), false);
+        draw::Fill(dl, ImVec2(x0, y), ImVec2(x1, y + hl), 0.0f, col);
+        dl->PopClipRect();
+        return;
+    }
+    const ImVec2 p(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
+    const float w = CardInnerWidth();
+    draw::Fill(dl, p, ImVec2(p.x + std::min(w, AvailW()), p.y + hl), 0.0f, col);
+    ImGui::Dummy(ImVec2(std::min(w, AvailW()), hl));
 }
 
 }  // namespace ui_kit
