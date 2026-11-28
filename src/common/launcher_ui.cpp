@@ -313,6 +313,14 @@ bool RunLauncher(void* hinstance) {
         in.start = ev.start;
         in.back = ev.back;
         in.has_gamepad = connected;
+        // Button glyphs follow the first connected controller's family.
+        {
+            const input::DeviceInfo pad = input::GetDeviceInfo(0);
+            cfg.pad_style = pad.is_steam_deck  ? uk::PadStyle::SteamDeck
+                            : pad.is_dualsense ? uk::PadStyle::PlayStation
+                            : pad.is_switch    ? uk::PadStyle::Nintendo
+                                               : uk::PadStyle::Xbox;
+        }
         // LB / RB / Start / quick find are suspended while the file browser or a key-rebind capture is up.
         in.modal_blocking = st.browser.IsOpen() || mkb::IsRebinding();
         const uk::ShellResult r = uk::DrawShell(cfg, pages.data(), int(pages.size()), shell, shell_cb, in);

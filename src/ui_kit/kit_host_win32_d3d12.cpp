@@ -906,6 +906,10 @@ RunResult Host::Run(bool* closed_by_os) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    // A capture must not depend on where the mouse pointer happens to be (hover states would differ per run).
+    if (!cfg_.capture_bmp.empty() || (!cfg_.capture_seq_dir.empty() && cfg_.capture_seq_frames > 0)) {
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+    }
     win32_backend_ = ImGui_ImplWin32_Init(hwnd_);
     if (!win32_backend_) {
         FailInit("ImGui Win32 backend");

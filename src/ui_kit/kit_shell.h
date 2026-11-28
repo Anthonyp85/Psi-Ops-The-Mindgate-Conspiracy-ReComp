@@ -105,8 +105,9 @@ struct ShellConfig {
     // frame), so DrawShell returns it as ShellResult::drag_rect with every interactive element in
     // no_drag_rects. False: the drag rect stays empty (system frame, or no window move at all).
     bool custom_titlebar = false;
-    bool show_window_buttons = false;  // minimize / close at the right end of the title bar; when false the
-                                       // status bar shows an Exit chip instead
+    bool show_window_buttons = false;  // minimize / close at the right end of the title bar. The status bar
+                                       // shows an Exit chip when this is false, and also whenever a gamepad
+                                       // is connected (a controller cannot reach the title bar)
     bool titlebar_play_chip = true;    // compact Play button in the title bar on every page
     bool show_search = true;
     bool show_hints = true;

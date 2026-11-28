@@ -1160,7 +1160,9 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
         }
         const float sch = Dp(kStatusChipHDp);
         const float scy = Snap(fb.y + (fh - sch) * 0.5f);
-        if (!config.show_window_buttons) {
+        // Shown when there are no window buttons, and always while a gamepad is connected: a controller cannot
+        // reach the title bar's close button, so it needs an exit it can focus.
+        if (!config.show_window_buttons || input.has_gamepad) {
             ChipLook look;
             look.font = FontCaption();
             look.fill = t.raised;

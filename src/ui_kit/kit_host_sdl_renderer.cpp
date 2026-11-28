@@ -505,6 +505,10 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    // A capture must not depend on where the mouse pointer happens to be (hover states would differ per run).
+    if (!config.capture_bmp.empty() || (!config.capture_seq_dir.empty() && config.capture_seq_frames > 0)) {
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+    }
     if (!ImGui_ImplSDL3_InitForSDLRenderer(win, ren)) {
         Logf(callbacks, "kit_host: ImGui_ImplSDL3_InitForSDLRenderer failed: %s", SDL_GetError());
         ImGui::DestroyContext(ctx);
