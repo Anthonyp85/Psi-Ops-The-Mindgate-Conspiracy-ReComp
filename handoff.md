@@ -94,7 +94,7 @@
   - Win64 / D3D12: `test_m5_ux.py` `4/4`, `test_m2_gameplay.py` PASS, `test_m3_mkb.py` PASS, `test_m3_replay.py` `6/6` (release; debug build skipped).
   - Linux / Vulkan (WSL2 Ubuntu 22.04; max `GLIBC_2.35`, `libPsiOps.so` with no `NEEDED` entries): `test_m5_ux.py` `4/4`, `test_m2_gameplay.py` PASS, `test_m3_mkb.py` PASS, `test_m3_replay.py` record + hybrid replay PASS.
   - Launcher captures are byte-identical between runs on both platforms, including a 140-frame scripted sequence with a held D-pad and a page switch; an unconfigured launcher run writes nothing.
-  - `tools/audit_release.py` gates 1, 2 and 2b PASS; `tools/gen_ui_kit_fonts.py --scan-binary` CLEAN on the built executable.
+  - Headers-only builds on both platforms PASS with `test_m5_ux.py --only-launcher-tabs`. The CI sequence was run locally: `release.bat --skip-build` then `audit_release.py --ci --platform win64` PASS (gates 1, 2, 2b, 4; 36 files in the archive, as before), and `release_linux.sh --skip-build` with Gate 5 PASS. `tools/gen_ui_kit_fonts.py --scan-binary` is CLEAN on the built executable.
   - An independent read-only review of `src/ui_kit/` found no critical or high-severity defect; its medium and low findings in the two host loops are fixed (see the last kit commit on the branch).
   - Not run here: `test_real_upscalers.py`, `test_shader_precompile.py`, `test_m4_perf.py`, `test_issue2_unicode_and_options.py`.
   - Not verifiable by the in-process tests, so left for a person: dragging the borderless window, Alt+Tab, mouse and touch interaction, a real gamepad, Steam Deck / Gamescope hardware, the Windows 10 frame, a live monitor-DPI change, a real key rebind and tooltips.
