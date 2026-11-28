@@ -39,7 +39,13 @@ struct Config {
 
     bool custom_frame = true;   // Windows: borderless window, client-drawn title bar
     bool borderless = false;    // Linux: SDL_WINDOW_BORDERLESS (Steam Deck / Gamescope)
+    // The user may resize, maximize and (on Windows) snap the window. Every size change re-runs
+    // Callbacks::setup with the new size (first = false), and the host keeps drawing while a border is
+    // dragged. The window never gets smaller than the minimum size (dp at scale 1, like width_dp).
     bool resizable = false;
+    int min_width_dp = 960;
+    int min_height_dp = 600;
+    bool start_maximized = false;  // only with `resizable`
 
     float clear_rgb[3] = {0.045f, 0.062f, 0.090f};
 
@@ -64,11 +70,15 @@ struct SetupContext {
     float scale;
     ImVec2 size_px;
     TextureBackend& textures;
-    bool first;  // false on a rebuild (the host has already released the backend's font texture)
+    bool first;  // false on a rebuild
     // Window size in Dear ImGui display coordinates: what the shell lays out in. Equal to size_px except where
     // the framebuffer is denser than the window (a HiDPI compositor on Linux); bake textures at size_px and
     // scale display-coordinate rects by size_px / display_size.
     ImVec2 display_size{};
+    // True at startup and whenever the scale changed: build the font atlas (the host has released the
+    // backend's font texture and uploads the new atlas afterwards). False when only the size changed: the
+    // atlas and the scale-dependent style are still valid and the font atlas MUST NOT be touched.
+    bool rebuild_fonts = true;
 };
 
 struct Frame {
@@ -82,12 +92,14 @@ struct Frame {
     // already reference must not be destroyed until the next frame: swap textures before drawing.
     TextureBackend* textures = nullptr;
     void* native_window = nullptr;  // HWND or SDL_Window*
+    bool maximized = false;         // the window is maximized (for the title bar's maximize / restore button)
 };
 
 // What the UI asks of the window this frame.
 struct WindowRequest {
     bool quit = false;      // end the loop (Play or Exit was chosen)
     bool minimize = false;
+    bool toggle_maximize = false;  // maximize, or restore when maximized (ignored unless Config::resizable)
     // Custom-frame hit testing, in Dear ImGui display coordinates (the space of ImGuiIO::DisplaySize, which
     // is what the shell lays out in; hosts convert to their native units): dragging inside drag_rect moves
     // the window, except over the no_drag_rects (buttons, search box).
@@ -96,7 +108,9 @@ struct WindowRequest {
 };
 
 struct Callbacks {
-    // Build fonts, apply the style, create textures. Must be callable repeatedly.
+    // Build fonts (when SetupContext::rebuild_fonts), apply the style, create textures. Must be callable
+    // repeatedly: it runs again on every scale or size change, many times a second while the user drags a
+    // window border, so keep the size-only path cheap.
     std::function<void(const SetupContext&)> setup;
     // Called after the platform and renderer backends' NewFrame and before ImGui::NewFrame, every rendered
     // frame. The place to adjust ImGuiIO backend flags (for example ui_kit::PadSyncBackendFlag) so they

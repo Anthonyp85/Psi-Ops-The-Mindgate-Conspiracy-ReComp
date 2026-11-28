@@ -187,6 +187,16 @@ Options Parse(const std::vector<std::string>& args, const EnvLookup& env) {
             frames = frames_valid ? *n : 0;
         } else if (TakeValue(args, i, "--launcher-nav-script", v)) {
             o.nav_script = v;
+        } else if (TakeValue(args, i, "--launcher-size", v)) {
+            // "<W>x<H>" in dp; anything else leaves the default size.
+            const size_t x = v.find_first_of("xX");
+            const auto w = x == std::string::npos ? std::nullopt : ParseIntStrict(std::string_view(v).substr(0, x));
+            const auto h = x == std::string::npos ? std::nullopt : ParseIntStrict(std::string_view(v).substr(x + 1));
+            const bool ok = w && h && *w >= 640 && *w <= 7680 && *h >= 400 && *h <= 4320;
+            o.window_w_dp = ok ? *w : 0;
+            o.window_h_dp = ok ? *h : 0;
+        } else if (a == "--launcher-maximized") {
+            o.maximized = true;
         }
     }
 

@@ -483,6 +483,7 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
 
     SDL_WindowFlags flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (config.resizable) flags |= SDL_WINDOW_RESIZABLE;
+    if (config.resizable && config.start_maximized && !config.borderless) flags |= SDL_WINDOW_MAXIMIZED;
     if (config.borderless) flags |= SDL_WINDOW_BORDERLESS;
     SDL_Window* win = SDL_CreateWindow(config.title_utf8.c_str(), win_w, win_h, flags);
     if (!win) {
@@ -506,6 +507,10 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
         return RunResult::InitFailed;
     }
     SDL_SetRenderVSync(ren, 1);
+    if (config.resizable) {
+        SDL_SetWindowMinimumSize(win, std::max(1, int(std::lround(float(std::max(1, config.min_width_dp)) * scale))),
+                                 std::max(1, int(std::lround(float(std::max(1, config.min_height_dp)) * scale))));
+    }
     const char* ren_name_c = SDL_GetRendererName(ren);
     const std::string ren_name = ren_name_c ? ren_name_c : "?";
 
@@ -688,6 +693,7 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
         frame.display_size = display_size();
         frame.textures = &textures;
         frame.native_window = win;
+        frame.maximized = (SDL_GetWindowFlags(win) & SDL_WINDOW_MAXIMIZED) != 0;
         t_prev_frame = t_frame;
 
         ImGui_ImplSDLRenderer3_NewFrame();
@@ -784,7 +790,12 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
 
         // ---- Window requests ----
         if (req.quit) running = false;
-        if (req.minimize) SDL_MinimizeWindow(win);
+        if (req.minimize) {
+            SDL_MinimizeWindow(win);
+        } else if (req.toggle_maximize && config.resizable) {
+            if (SDL_GetWindowFlags(win) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(win);
+            else SDL_MaximizeWindow(win);
+        }
         hit.drag = req.drag_rect;
         hit.no_drag = std::move(req.no_drag_rects);
         if (hit_test_allowed && !hit_test_installed && !hit_test_failed && RectValid(hit.drag)) {

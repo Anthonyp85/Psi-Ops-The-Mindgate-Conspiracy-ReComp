@@ -108,6 +108,8 @@ struct ShellConfig {
     bool show_window_buttons = false;  // minimize / close at the right end of the title bar. The status bar
                                        // shows an Exit chip when this is false, and also whenever a gamepad
                                        // is connected (a controller cannot reach the title bar)
+    bool show_maximize_button = false; // with show_window_buttons: a maximize / restore button between
+                                       // minimize and close (for a resizable window)
     bool titlebar_play_chip = true;    // compact Play button in the title bar on every page
     bool show_search = true;
     bool show_hints = true;
@@ -136,6 +138,7 @@ struct ShellInput {
     bool start = false;
     bool back = false;            // opens the gamepad quick-find list
     bool has_gamepad = false;
+    bool window_maximized = false;  // the maximize button shows "restore" instead
     // A game modal (file browser, key capture) is open: page switching, Start and search are suspended.
     bool modal_blocking = false;
 };
@@ -183,6 +186,7 @@ struct ShellResult {
     bool play = false;
     bool exit = false;
     bool minimize = false;
+    bool toggle_maximize = false;  // the maximize / restore button was clicked
     // Window drag region (the title bar) and the interactive rects inside it, in Dear ImGui display
     // coordinates. Only with ShellConfig::custom_titlebar; otherwise empty.
     ImVec4 drag_rect{};

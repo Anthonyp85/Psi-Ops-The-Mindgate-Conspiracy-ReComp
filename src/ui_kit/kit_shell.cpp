@@ -239,8 +239,11 @@ bool Chip(const char* id, ImVec2 p, float w, float h, const char* label, Icon ic
     return pressed && enabled;
 }
 
-// Minimize / close: 34 x 28 transparent buttons with a hover wash.
-bool WindowButton(const char* id, ImVec2 p, Icon icon, bool danger, ImVec4* out_rect) {
+enum class WinGlyph { Minimize, Maximize, Restore, Close };
+
+// Minimize / maximize / close: 34 x 28 transparent buttons with a hover wash.
+bool WindowButton(const char* id, ImVec2 p, WinGlyph glyph, ImVec4* out_rect) {
+    const bool danger = glyph == WinGlyph::Close;
     const Theme& t = T();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     p = ImVec2(Snap(p.x), Snap(p.y));
@@ -258,16 +261,32 @@ bool WindowButton(const char* id, ImVec2 p, Icon icon, bool danger, ImVec4* out_
     const ImU32 col = A(Mix(t.text_secondary, danger ? t.bad.fg : t.text_primary, hv));
     const float s = Dp(14);
     const ImVec2 ip(Snap(p.x + (sz.x - s) * 0.5f), Snap(p.y + (sz.y - s) * 0.5f));
-    if (HasIcons()) {
-        draw::IconGlyph(dl, ip, s, icon, col);
-    } else {
-        const float th = std::max(1.0f, Dp(1.5f));
-        if (icon == Icon::Close) {
-            dl->AddLine(ImVec2(ip.x + s * 0.2f, ip.y + s * 0.2f), ImVec2(ip.x + s * 0.8f, ip.y + s * 0.8f), col, th);
-            dl->AddLine(ImVec2(ip.x + s * 0.8f, ip.y + s * 0.2f), ImVec2(ip.x + s * 0.2f, ip.y + s * 0.8f), col, th);
+    const float th = std::max(1.0f, std::round(Dp(1.25f)));
+    if (glyph == WinGlyph::Maximize || glyph == WinGlyph::Restore) {
+        // Drawn, not from the icon font: a square, or two overlapping squares for "restore".
+        const float r = Dp(1.5f);
+        const float half = th * 0.5f;
+        auto box = [&](float x0, float y0, float x1, float y1) {
+            dl->AddRect(ImVec2(Snap(ip.x + s * x0) + half, Snap(ip.y + s * y0) + half),
+                        ImVec2(Snap(ip.x + s * x1) - half, Snap(ip.y + s * y1) - half), col, r, 0, th);
+        };
+        if (glyph == WinGlyph::Maximize) {
+            box(0.14f, 0.14f, 0.86f, 0.86f);
         } else {
-            dl->AddLine(ImVec2(ip.x + s * 0.18f, ip.y + s * 0.5f), ImVec2(ip.x + s * 0.82f, ip.y + s * 0.5f), col, th);
+            // Back square: only its top and right edges show behind the front one.
+            const ImVec2 a(Snap(ip.x + s * 0.34f) + half, Snap(ip.y + s * 0.10f) + half);
+            const ImVec2 b(Snap(ip.x + s * 0.90f) - half, Snap(ip.y + s * 0.66f) - half);
+            dl->AddLine(a, ImVec2(b.x, a.y), col, th);
+            dl->AddLine(ImVec2(b.x, a.y), b, col, th);
+            box(0.10f, 0.30f, 0.70f, 0.90f);
         }
+    } else if (HasIcons()) {
+        draw::IconGlyph(dl, ip, s, glyph == WinGlyph::Close ? Icon::Close : Icon::Minimize, col);
+    } else if (glyph == WinGlyph::Close) {
+        dl->AddLine(ImVec2(ip.x + s * 0.2f, ip.y + s * 0.2f), ImVec2(ip.x + s * 0.8f, ip.y + s * 0.8f), col, th);
+        dl->AddLine(ImVec2(ip.x + s * 0.8f, ip.y + s * 0.2f), ImVec2(ip.x + s * 0.2f, ip.y + s * 0.8f), col, th);
+    } else {
+        dl->AddLine(ImVec2(ip.x + s * 0.18f, ip.y + s * 0.5f), ImVec2(ip.x + s * 0.82f, ip.y + s * 0.5f), col, th);
     }
     if (out_rect) *out_rect = R(p.x, p.y, b.x, b.y);
     return pressed;
@@ -842,14 +861,20 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
     if (config.show_window_buttons) {
         const float bw = Dp(kWinBtnWDp);
         const float by = Snap(tb_cy - Dp(kWinBtnHDp) * 0.5f);
-        ImVec4 r_close{}, r_min{};
-        if (WindowButton("##ui_kit_close", ImVec2(right_start - bw, by), Icon::Close, true, &r_close)) res.exit = true;
-        if (WindowButton("##ui_kit_minimize", ImVec2(right_start - 2.0f * bw, by), Icon::Minimize, false, &r_min)) {
-            res.minimize = true;
-        }
+        ImVec4 r_close{}, r_max{}, r_min{};
+        float bx = right_start - bw;
+        if (WindowButton("##ui_kit_close", ImVec2(bx, by), WinGlyph::Close, &r_close)) res.exit = true;
         no_drag.push_back(r_close);
+        if (config.show_maximize_button) {
+            bx -= bw;
+            const WinGlyph g = input.window_maximized ? WinGlyph::Restore : WinGlyph::Maximize;
+            if (WindowButton("##ui_kit_maximize", ImVec2(bx, by), g, &r_max)) res.toggle_maximize = true;
+            no_drag.push_back(r_max);
+        }
+        bx -= bw;
+        if (WindowButton("##ui_kit_minimize", ImVec2(bx, by), WinGlyph::Minimize, &r_min)) res.minimize = true;
         no_drag.push_back(r_min);
-        right_start -= 2.0f * bw + Dp(kGroupGapDp);
+        right_start = bx - Dp(kGroupGapDp);
     }
     {
         const float ch = Dp(kTitleChipHDp);

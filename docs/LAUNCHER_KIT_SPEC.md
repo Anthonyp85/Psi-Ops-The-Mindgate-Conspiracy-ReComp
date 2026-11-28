@@ -137,13 +137,17 @@ x 800 handheld screen read at arm's length.
 | Layout unit | dp; `Theme::dp(v) = round(v * scale)`; spacing scale `Theme::space(n) = dp(4n)` |
 | Reference client size | 1280 x 800 dp (`host::Config::width_dp`, `height_dp`) |
 | Fallback client size | the game glue picks 1180 x 740 dp when 1280 x 800 dp at the current scale does not fit the primary monitor's work area (Windows), or when a decorated Linux desktop is smaller than 1280 x 864; captures and borderless windows always use 1280 x 800 |
+| Interface zoom | a game MAY draw at a multiple of the host's scale: it passes `scale x zoom` to `BuildTheme` and `LoadFonts`. The reference launcher uses 1.1 and, on Windows, opens the window at 1280 x 800 dp x 1.1 when that fits, so the layout keeps its room; captures and the Linux window stay 1280 x 800 with the zoomed content. |
+| Minimum client size | `host::Config::min_width_dp` x `min_height_dp` (defaults 960 x 600; the reference launcher uses 1040 x 620), enforced by the host for a resizable window |
+| Size override | `--launcher-size <W>x<H>` (dp, 640..7680 x 400..4320) for layout review at any size, also in captures; `--launcher-maximized` starts maximized |
 | Windows scale | monitor DPI / 96, clamped to 1.0..2.5. Client size = size in dp x scale; if that still exceeds the work area the host clamps the client and keeps the scale (it logs the clamp). |
 | Windows DPI change | Per-Monitor-V2: adopt the suggested window rect at once, rebuild fonts, style and backdrop on the next loop iteration, never mid-frame (9.4). |
 | Linux scale | `forced_scale` when set, otherwise 1.0. On a high-density compositor SDL scales the 1:1 output. |
 | Forced scale | `--launcher-scale 0.75..3.0` sets `host::Config::forced_scale`; out-of-range values mean automatic. A forced scale survives DPI changes. |
 
-A launcher SHOULD stay usable by scrolling, not by clipping, down to 1024 x 640 dp. The scale is never
-lowered to make the window fit.
+A launcher SHOULD stay usable by scrolling, not by clipping, down to its minimum client size. The scale is
+never lowered to make the window fit. Above the reference size the content column keeps its maximum width
+and stays centred; the bars and the backdrop span the window.
 
 Narrow-width behaviour, as built:
 
@@ -169,7 +173,7 @@ keep this property: one layout function, two consumers.
 
 | Context | Frame | Title bar | Window buttons | Exit chip |
 |---|---|---|---|---|
-| Windows (default) | borderless, title bar drawn in the client area (`host::Config::custom_frame`, `ShellConfig::custom_titlebar`) | full, draggable | minimize and close (`ShellConfig::show_window_buttons`) | only while a gamepad is connected |
+| Windows (default) | borderless, title bar drawn in the client area (`host::Config::custom_frame`, `ShellConfig::custom_titlebar`); resizable | full, draggable | minimize, maximize / restore and close (`ShellConfig::show_window_buttons`, `show_maximize_button`) | only while a gamepad is connected |
 | Windows, `XBE_LAUNCHER_NATIVE_FRAME` set | native caption | drawn (search, chips, Play chip), not draggable | none in the client area | always |
 | Linux desktop | SDL window with system decorations, resizable | drawn, not draggable | none | always |
 | Steam Deck, Gamescope, or a desktop exactly 1280 x 800 | borderless (`host::Config::borderless`, set when `SteamDeck=1` or the desktop is exactly 1280 x 800), not resizable | drawn, not draggable | none | always |
@@ -183,8 +187,15 @@ Custom-frame rules (Windows):
   pill, chips, Play chip, window buttons), in Dear ImGui display coordinates. The host answers
   `WM_NCHITTEST` with `HTCAPTION` inside the drag region and `HTCLIENT` elsewhere, using the rects of the
   last rendered frame.
-- The window is not resizable (`host::Config::resizable = false`); with no maximize box, double-clicking
-  the drag region does nothing.
+- The window is resizable (`host::Config::resizable`): the outer 6 dp of the client area answer
+  `WM_NCHITTEST` with the resize codes (not while maximized), the style keeps the thick frame and the
+  maximize box, so dragging to a screen edge, Win + arrow keys and a double-click on the drag region snap,
+  dock and maximize as for any window. The maximize button returns `ShellResult::toggle_maximize` ->
+  `WindowRequest::toggle_maximize`; the host reports the state in `Frame::maximized`, which the game passes
+  as `ShellInput::window_maximized` so the button shows "restore". The two glyphs are drawn, not taken from
+  the icon font.
+- While the user drags a border or the title bar, Windows runs its own message loop; the host keeps the UI
+  drawn and resized from a timer in that loop, with the same rebuild and frame steps as its own loop.
 - Alt+F4, the taskbar and the system menu close the window as an OS close (`closed_by_os`): no write.
 - Minimize comes back through `WindowRequest::minimize`; the host calls the platform minimize.
 - The window keeps the DWM drop shadow, the Windows 11 rounded corners and a dark 1 px border.
@@ -822,6 +833,10 @@ pixel exceeds relative luminance 0.068 and the mean stays at or below 0.0165, wh
 | `border_width` | 1 (at least 1 px after scaling) | 1 |
 | Spacing | `space(n)` = 4n: 4, 8, 12, 16, 20, 24 | same |
 
+Type sizes are Dear ImGui font sizes, that is line heights (ascent plus descent): for Inter the em is about
+0.83 of the size, so `type_body` 15 is a 12.4 px em. Compare with em-based toolkits accordingly, and use an
+interface zoom (2.4) when a desktop launcher should read larger.
+
 Type scale (fonts are loaded at exactly these sizes by `LoadFonts`; `FontSet` in
 `src/ui_kit/kit_fonts.h`):
 
@@ -1250,7 +1265,8 @@ the renderer stopped working after the window was shown and the loop ended early
 display coordinates, the space the shell lays out in. They are equal except where the framebuffer is denser
 than the window (a high-density compositor on Linux): textures are baked at `size_px`, and rects computed in
 display coordinates are scaled by `size_px / display_size` first.
-`WindowRequest` returns `quit`, `minimize`, `drag_rect` and `no_drag_rects` (copied from `ShellResult`,
+`Frame::maximized` reports a maximized window. `WindowRequest` returns `quit`, `minimize`, `toggle_maximize`,
+`drag_rect` and `no_drag_rects` (copied from `ShellResult`,
 in Dear ImGui display coordinates; the host converts them to native units).
 
 Inside `frame`, the game calls `motion::NewFrame(delta_s)`, feeds the pad (`PadFeed`), builds
@@ -1292,11 +1308,17 @@ Windows: on `WM_DPICHANGED` (unless the scale is forced) the host adopts the sug
 records the new DPI; on `WM_SIZE` it records a resize. On the next loop iteration, before `NewFrame`:
 
 1. wait for the GPU to be idle;
-2. release the backend's device objects (font texture and its descriptor);
+2. if the scale changed: release the backend's device objects (font texture and its descriptor);
 3. if the size changed: resize the swapchain;
-4. call `setup(first = false)`;
-5. recreate the backend's device objects;
-6. log `kit host: rebuild -> scale <s>, <w>x<h>` (diagnostics, not a marker).
+4. call `setup` with `first = false` and `rebuild_fonts` = "the scale changed";
+5. if the scale changed: recreate the backend's device objects;
+6. log `kit host: rebuild -> scale <s>, <w>x<h>` (diagnostics, not a marker; not logged for each step of a
+   border drag).
+
+`SetupContext::rebuild_fonts` is true at startup and after a scale change. When it is false only the size
+changed: the font atlas is still valid and MUST NOT be touched, and `setup` SHOULD be cheap, because it runs
+many times a second while a border is dragged (re-bake the backdrop; keep fonts, and keep a decoded
+background picture instead of reading the file again).
 
 Linux: on a pixel-size or display-scale change the host releases the font texture, calls `setup(first =
 false)` with the new `size_px` (the scale stays fixed), recreates the font texture and logs `kit_host:
@@ -1333,7 +1355,7 @@ else:
 | Re-bake triggers | size or scale change (every `setup`), layout change, accent change, backdrop preference change. Never on a page switch. |
 | Generation | rendered at reduced resolution from `surface_base`, two soft glows in the accent hue and a neighbouring hue (28 to 44 degrees away, chosen by the seed, steered out of the brown band), and the motif drawn faintly; box-blurred (`BoxBlur`, 3 passes approximate a Gaussian); brightness-limited (5.3); bilinear upsampled with a gentle vignette and an 8 x 8 ordered dither so dark gradients do not band |
 | Blur | `BackdropBlur::Strong` (default: 1/4 working resolution, radius 2.2% of the short side), `Light` (1/2, 0.8%), `Off` (full resolution, no blur); the working short side never drops below 160 px. Preference `[launcher] backdrop_blur` |
-| User picture | `[launcher] backdrop = "picture"` with `backdrop_image` (UTF-8 path). Decoding is game glue (the kit has no decoder). The reference glue uses SDL3's built-in loader (PNG and BMP), checks the file header against limits before decoding (64 MB file, 8192 px a side), composites transparent areas over `surface_base` and pre-scales to at most twice the cover size; `PrepareUserBackdrop` then cover-fits it (centre crop), resamples and applies the same blur, limiter and dither. The decoded picture is not kept, so every re-bake decodes again. A picture that cannot be used falls back to the generated backdrop with a status message, never an error dialog. |
+| User picture | `[launcher] backdrop = "picture"` with `backdrop_image` (UTF-8 path). Decoding is game glue (the kit has no decoder). The reference glue uses SDL3's built-in loader (PNG and BMP), checks the file header against limits before decoding (64 MB file, 8192 px a side), composites transparent areas over `surface_base` and pre-scales to at most twice the cover size; `PrepareUserBackdrop` then cover-fits it (centre crop), resamples and applies the same blur, limiter and dither. The reference glue keeps the decoded picture while the launcher runs (decoded for at least the desktop size) so a resize or an accent change re-bakes without reading the file again, and frees it at teardown. A picture that cannot be used falls back to the generated backdrop with a status message, never an error dialog. |
 | None | `backdrop = "none"`: the image is filled with `surface_base` and the panes are composed onto it, so it is baked like the other two choices. |
 | Upload failure | the only live-pane case: `ShellConfig::backdrop = nullptr`, `chrome_baked = false`; the shell fills `surface_base` and draws the panes live, with the same look. A host MAY also choose not to bake. |
 | Live changes | appearance changes made while the launcher runs apply at the start of the next frame, before `DrawShell`: accent or reduced motion rebuild the theme (`BuildTheme`, `ApplyToImGuiStyle`, `SetTheme`, `motion::Configure`) and re-bake; a layout change sets `ShellConfig::layout` and re-bakes; background, picture and blur changes only re-bake. The new texture is created before the old one is destroyed. |
@@ -1366,6 +1388,8 @@ parser is pure: no writes, no logging.
 | `--launcher-reduced-motion` | - | flag | reduced motion for this run |
 | `--launcher-layout` | - | `sidebar`, `tabs` (case-insensitive) | layout for this run; invalid values leave the saved preference |
 | `--launcher-scale` | - | 0.75..3.0 (strict float) | forced UI scale; anything else means automatic |
+| `--launcher-size` | - | `<W>x<H>` in dp, 640..7680 x 400..4320 | client size for this run, also in captures; anything else means the default |
+| `--launcher-maximized` | - | flag | start maximized (where the window is resizable) |
 | `--launcher-accent` | - | swatch id | accent for this run; an unknown id gives the brand accent |
 | `--capture-launcher-sequence <dir>` | - | UTF-8 path | frame-sequence capture |
 | `--capture-launcher-frames N` | - | 1..600 (strict integer) | frames in the sequence; 60 when a directory is given and N is missing or invalid; ignored without a directory |
@@ -1446,7 +1470,7 @@ The host owns steps 1, 4 and 5; the game glue owns the rest.
 
 | Aspect | Windows, D3D12 (`kit_host_win32_d3d12.cpp`) | Linux, SDL_Renderer (`kit_host_sdl_renderer.cpp`) | Vulkan-only host (own file) | Steam Deck / Gamescope |
 |---|---|---|---|---|
-| Window | Win32, borderless custom frame by default, native frame with `XBE_LAUNCHER_NATIVE_FRAME`; not resizable | SDL3 window with system decorations, resizable, centred; borderless when `SteamDeck=1` or the desktop is exactly 1280 x 800 | SDL3 window with `SDL_WINDOW_VULKAN` | borderless, not resizable, fills the 1280 x 800 screen |
+| Window | Win32, borderless custom frame by default, native frame with `XBE_LAUNCHER_NATIVE_FRAME`; resizable, maximizable, snaps | SDL3 window with system decorations, resizable, centred; borderless when `SteamDeck=1` or the desktop is exactly 1280 x 800 | SDL3 window with `SDL_WINDOW_VULKAN` | borderless, not resizable, fills the 1280 x 800 screen |
 | Size | 1280 x 800 dp x scale, or 1180 x 740 dp when that does not fit the work area; clamped to the work area, centred | 1280 x 800, or 1180 x 740 on a decorated desktop smaller than 1280 x 864 | as Linux | 1280 x 800 |
 | Scale | monitor DPI / 96 (1.0..2.5), per-monitor-v2 rebuild | forced or 1.0; `SDL_WINDOW_HIGH_PIXEL_DENSITY` lets SDL scale the output on high-density compositors | 1.0 or the SDL display content scale (implementer's choice; MUST be stable for a run) | 1.0 |
 | Device | dedicated D3D12 device (feature level 11_0), flip-discard, 2 BGRA8 buffers, present with vsync, wait for the GPU each frame | `SDL_CreateRenderer(window, "software")` unless `SDL_RENDER_DRIVER` names another; falls back to the default renderer; vsync on | own instance and device, separate from the game's, destroyed before the game starts | as Linux |
@@ -1455,7 +1479,7 @@ The host owns steps 1, 4 and 5; the game glue owns the rest.
 | Idle | `MsgWaitForMultipleObjectsEx`, 16 ms with a pad, 100 ms without | `SDL_WaitEventTimeout`, 16 / 100 ms | `SDL_WaitEventTimeout` | as Linux; the pad is polled through `needs_frame`, not OS events |
 | Capture readback | copy the finished back buffer to a readback buffer before present | `SDL_RenderReadPixels` before present | copy the swapchain image (needs transfer-source usage) to a host-visible buffer | as Linux |
 | Window drag | `WM_NCHITTEST` from the drag rects | `SDL_SetWindowHitTest` only for a borderless window outside Gamescope with a drag rect (the reference glue sets none) | implementer's choice | none |
-| Window buttons | minimize, close | none | none | none |
+| Window buttons | minimize, maximize / restore, close | none | none | none |
 | Known limits | Alt+Enter disabled (`DXGI_MWA_NO_ALT_ENTER`) | no automatic high-DPI scaling; software renderer cost grows with blended area, hence the baked chrome and the fast path | font atlas recreation API differs per ImGui Vulkan backend version | the system browser may be hidden in the gaming session; external links also show the URL in the status bar |
 
 Why Linux defaults to the software renderer: creating an OpenGL renderer can make X11 recreate the window
@@ -1752,8 +1776,9 @@ pointers), because the kit's theme, font, motion and pad state belong to one ImG
 1. Text outside Latin-1 (plus the few embedded punctuation marks) renders as "?"; widening the embedded
    range is a generator change.
 2. No touch drag-to-scroll in the content column; Dear ImGui has none built in.
-3. The Windows launcher window is not resizable; the Linux decorated window is resizable but layouts are
-   only tuned at the reference and fallback sizes.
+3. The window size and position are not remembered between runs; `--launcher-size` and
+   `--launcher-maximized` set them for one run. The Windows 11 snap-layout flyout does not appear over the
+   client-drawn maximize button (edge snapping and Win + arrow keys work).
 4. On the Software tier, stroke corners on pills (chips, key caps, focus rings) look stepped at scale 1.
 5. Gold-family fills give amber procedural backdrops, because the backdrop takes its glow hues from
    `GameBrand::accent`; a second glow colour per brand would fix it.

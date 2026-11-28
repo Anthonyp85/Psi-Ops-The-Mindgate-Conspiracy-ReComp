@@ -40,6 +40,9 @@ struct Options {
     std::filesystem::path capture_sequence_dir; // --capture-launcher-sequence <dir>
     int capture_frames = 0;                    // --capture-launcher-frames N (1..600); 60 when a dir is given
     std::string nav_script;                    // --launcher-nav-script "<script>" (raw, parsed later)
+    int window_w_dp = 0;                       // --launcher-size <W>x<H> (640..7680 x 400..4320, dp); 0 = default
+    int window_h_dp = 0;
+    bool maximized = false;                    // --launcher-maximized (start maximized where the window allows it)
     bool perf_log = false;                     // XBE_LAUNCHER_PERF non-empty and not "0"
     bool native_frame = false;                 // XBE_LAUNCHER_NATIVE_FRAME non-empty and not "0"
 };

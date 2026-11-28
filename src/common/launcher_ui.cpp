@@ -62,6 +62,14 @@ constexpr const char* kPlatform = "Win64";
 constexpr const char* kPlatform = "Linux";
 #endif
 
+// Interface size. The kit's reference type scale is small for a desktop window, so the launcher draws
+// everything (text, rows, controls, paddings) at 110% of the host's scale; a window opened at the default size
+// grows by the same factor on Windows, so the layout keeps its room.
+constexpr float kUiZoom = 1.1f;
+// Smallest window the shell lays out without overlapping the title bar's controls (dp at host scale 1).
+constexpr int kMinWindowWDp = 1040;
+constexpr int kMinWindowHDp = 620;
+
 // core/input.h button mask (HeldOnAnyController): 0x0001 UP, 0x0002 DOWN, 0x0004 LEFT, 0x0008 RIGHT,
 // 0x0010 START, 0x0020 BACK, 0x0100 LB, 0x0200 RB, 0x1000 A, 0x2000 B, 0x4000 X, 0x8000 Y.
 constexpr uint16_t kInputStart = 0x0010u;
@@ -108,6 +116,11 @@ bool EnvIsOne(const char* name) {
 void ChooseWindowSize(const launcher_cli::Options& opts, bool custom_frame, int& w_dp, int& h_dp) {
     w_dp = 1280;
     h_dp = 800;
+    if (opts.window_w_dp > 0 && opts.window_h_dp > 0) {
+        w_dp = opts.window_w_dp;
+        h_dp = opts.window_h_dp;
+        return;
+    }
     if (!opts.capture_bmp.empty()) return;  // captures are always taken at the reference size
     const UINT dpi = GetDpiForSystem();
     const float scale = opts.forced_scale > 0.0f ? opts.forced_scale : std::clamp(float(dpi) / 96.0f, 1.0f, 2.5f);
@@ -123,7 +136,12 @@ void ChooseWindowSize(const launcher_cli::Options& opts, bool custom_frame, int&
     }
     const LONG work_w = mi.rcWork.right - mi.rcWork.left - frame_w;
     const LONG work_h = mi.rcWork.bottom - mi.rcWork.top - frame_h;
-    if (std::lround(1280.0f * scale) > work_w || std::lround(800.0f * scale) > work_h) {
+    // Preferred: the reference size grown by the interface zoom. Then the reference size, then a smaller one.
+    const int zw = int(std::lround(1280.0f * kUiZoom)), zh = int(std::lround(800.0f * kUiZoom));
+    if (std::lround(float(zw) * scale) <= work_w && std::lround(float(zh) * scale) <= work_h) {
+        w_dp = zw;
+        h_dp = zh;
+    } else if (std::lround(1280.0f * scale) > work_w || std::lround(800.0f * scale) > work_h) {
         w_dp = 1180;
         h_dp = 740;
     }
@@ -132,6 +150,11 @@ void ChooseWindowSize(const launcher_cli::Options& opts, bool custom_frame, int&
 void ChooseWindowSize(const launcher_cli::Options& opts, bool borderless, int& w_dp, int& h_dp) {
     w_dp = 1280;
     h_dp = 800;
+    if (opts.window_w_dp > 0 && opts.window_h_dp > 0) {
+        w_dp = opts.window_w_dp;
+        h_dp = opts.window_h_dp;
+        return;
+    }
     if (!opts.capture_bmp.empty() || borderless) return;
     const app::Mode desk = app::Desktop();
     // Room for the system title bar and a panel when the window is decorated.
@@ -393,6 +416,7 @@ bool RunLauncher(void* hinstance) {
     cfg.layout = initial_look.sidebar ? uk::NavLayout::Sidebar : uk::NavLayout::TopTabs;
     cfg.custom_titlebar = custom_frame;
     cfg.show_window_buttons = custom_frame;
+    cfg.show_maximize_button = custom_frame;
     cfg.allow_play_when_blocked = true;
     cfg.pad_style = uk::PadStyle::Xbox;
 
@@ -417,10 +441,13 @@ bool RunLauncher(void* hinstance) {
     hc.custom_frame = custom_frame;
     hc.borderless = borderless;
 #ifdef _WIN32
-    hc.resizable = false;  // fixed size, as before; per-monitor DPI changes still rebuild
+    hc.resizable = true;  // resize, maximize and snap; the title bar has a maximize button
 #else
     hc.resizable = !borderless;
 #endif
+    hc.min_width_dp = std::min(hc.width_dp, kMinWindowWDp);
+    hc.min_height_dp = std::min(hc.height_dp, kMinWindowHDp);
+    hc.start_maximized = opts.maximized;
     hc.capture_bmp = opts.capture_bmp;
     hc.capture_after_frames = 4;
     hc.capture_seq_dir = opts.capture_sequence_dir;
@@ -440,6 +467,16 @@ bool RunLauncher(void* hinstance) {
     lp::Look applied_look = initial_look;
     uint32_t applied_rev = st.look_rev;
     bool look_built = false;
+
+    // The decoded background picture, kept while the launcher runs so a resize or an accent change re-bakes
+    // without reading the file again. Decoded for at least the desktop size, so growing the window reuses it.
+    struct PictureCache {
+        std::string key;  // path, file size, modification time, base colour
+        int for_w = 0, for_h = 0;
+        uk::ImageRGBA8 image;
+        PictureResult result;
+    };
+    PictureCache pic_cache;
 
     // Bakes the backdrop for the current theme and shell layout (ComputeShellLayout -> ChromeRects -> generated,
     // picture or plain image -> ComposeChrome -> one opaque texture). The new texture is created before the old
@@ -472,12 +509,24 @@ bool RunLauncher(void* hinstance) {
             img.h = h;
             img.px.assign(size_t(w) * size_t(h), theme.surface_base | IM_COL32_A_MASK);
         } else if (look.backdrop == "picture" && !look.backdrop_image.empty()) {
-            PictureResult pr;
-            {
-                uk::ImageRGBA8 src;
-                pr = LoadPicture(lp::ResolvePicturePath(look.backdrop_image), w, h, theme.surface_base, src);
-                if (pr.ok) uk::PrepareUserBackdrop(src, theme, w, h, blur, img);
-            }  // the decoded picture is released here
+            const fs::path pic_path = lp::ResolvePicturePath(look.backdrop_image);
+            std::error_code pic_ec;
+            const auto pic_size = fs::file_size(pic_path, pic_ec);
+            const auto pic_time = fs::last_write_time(pic_path, pic_ec);
+            const std::string pic_key = app::PathToUtf8(pic_path) + "|" + std::to_string(pic_ec ? 0 : pic_size) + "|" +
+                                        std::to_string(pic_ec ? 0 : pic_time.time_since_epoch().count()) + "|" +
+                                        std::to_string(theme.surface_base);
+            if (pic_cache.key != pic_key || pic_cache.for_w < w || pic_cache.for_h < h) {
+                const app::Mode desk = app::Desktop();
+                pic_cache = PictureCache{};
+                pic_cache.key = pic_key;
+                pic_cache.for_w = std::max(w, int(desk.width));
+                pic_cache.for_h = std::max(h, int(desk.height));
+                pic_cache.result =
+                    LoadPicture(pic_path, pic_cache.for_w, pic_cache.for_h, theme.surface_base, pic_cache.image);
+            }
+            PictureResult pr = pic_cache.result;
+            if (pr.ok) uk::PrepareUserBackdrop(pic_cache.image, theme, w, h, blur, img);
             if (pr.ok && !img.Empty()) {
                 st.picture_info = pr.info;
             } else {
@@ -543,34 +592,38 @@ bool RunLauncher(void* hinstance) {
     uk::host::Callbacks hcb;
     hcb.log = [](const char* message) { LOGR("%s", message); };
     hcb.setup = [&](const uk::host::SetupContext& ctx) {
-        ctx.io.Fonts->Clear();
-        if (!uk::LoadFonts(ctx.io.Fonts, ctx.scale, uk::FontOptions{}, fonts)) {
-            ctx.io.Fonts->AddFontDefault();
-            fonts = uk::FontSet{};
+        const float ui_scale = ctx.scale * kUiZoom;
+        if (ctx.rebuild_fonts) {  // not on a size-only change: the atlas is still valid
+            ctx.io.Fonts->Clear();
+            if (!uk::LoadFonts(ctx.io.Fonts, ui_scale, uk::FontOptions{}, fonts)) {
+                ctx.io.Fonts->AddFontDefault();
+                fonts = uk::FontSet{};
+            }
         }
         uk::SetFonts(&fonts);
         // A rebuild also picks up an appearance change that has not been applied yet.
         const lp::Look look = lp::EffectiveLook(st);
         applied_rev = st.look_rev;
         mc.reduced = look.reduced_motion;
-        if (!ctx.first) {
+        if (!ctx.first && ctx.rebuild_fonts) {  // a new scale: tween state in old pixels is meaningless
             uk::motion::Reset();
             uk::motion::Configure(mc);
         }
-        apply_look(ctx.textures, ctx.size_px, ctx.display_size, ctx.scale, look, true);
-        st.ui_scale = ctx.scale;
+        apply_look(ctx.textures, ctx.size_px, ctx.display_size, ui_scale, look, true);
+        st.ui_scale = ui_scale;
     };
     hcb.before_new_frame = [&](ImGuiIO& io) { uk::PadSyncBackendFlag(io, pad_connected()); };
     hcb.frame = [&](const uk::host::Frame& f) -> uk::host::WindowRequest {
         frames_rendered = f.index + 1;
         st.native_window = f.native_window;
-        st.ui_scale = f.scale;
+        const float ui_scale = f.scale * kUiZoom;
+        st.ui_scale = ui_scale;
         uk::motion::NewFrame(f.delta_s);
         // An appearance change made last frame applies before anything is drawn (no style is pushed yet, and
         // no draw list of this frame refers to the old backdrop texture).
         if (st.look_rev != applied_rev && f.textures) {
             applied_rev = st.look_rev;
-            apply_look(*f.textures, f.size_px, f.display_size, f.scale, lp::EffectiveLook(st), false);
+            apply_look(*f.textures, f.size_px, f.display_size, ui_scale, lp::EffectiveLook(st), false);
         }
         lp::BeginFrame(st);
 
@@ -586,6 +639,7 @@ bool RunLauncher(void* hinstance) {
         in.start = ev.start;
         in.back = ev.back;
         in.has_gamepad = connected;
+        in.window_maximized = f.maximized;
         // Button glyphs follow the first connected controller's family.
         {
             const input::DeviceInfo pad = input::GetDeviceInfo(0);
@@ -623,6 +677,7 @@ bool RunLauncher(void* hinstance) {
         uk::host::WindowRequest req;
         req.quit = st.request_play || st.request_exit;
         req.minimize = r.minimize;
+        req.toggle_maximize = r.toggle_maximize;
         req.drag_rect = r.drag_rect;
         req.no_drag_rects = r.no_drag_rects;
         return req;
@@ -647,7 +702,7 @@ bool RunLauncher(void* hinstance) {
              "SDL3",
 #endif
              w, h, opts.autoplay_ms);
-        LOGR("launcher: kit shell (scale %.2f, %s layout, motion %s%s)", double(scale),
+        LOGR("launcher: kit shell (scale %.2f, %s layout, motion %s%s)", double(scale * kUiZoom),
              launcher_cli::LayoutToKey(layout), launcher_cli::MotionToKey(clock),
              initial_look.reduced_motion ? ", reduced" : "");
     };
@@ -660,6 +715,7 @@ bool RunLauncher(void* hinstance) {
         textures.Destroy(backdrop);
         cfg.backdrop = nullptr;
         cfg.chrome_baked = false;
+        pic_cache = PictureCache{};  // the game does not need the decoded picture
         uk::PadRelease(ImGui::GetIO());
         uk::ClearSettingFocus();  // a search jump that was never consumed must not reach the in-game overlay
         mkb::CancelRebind();  // never carry a pending capture into the game window

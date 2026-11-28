@@ -60,6 +60,10 @@ constexpr uint32_t kSettleFrames = 3;
 constexpr DWORD kIdleWaitMs = 100;
 constexpr DWORD kPadWaitMs = 16;
 constexpr uint32_t kPerfWindow = 120;
+// Windows runs its own message loop while the user drags a border or the title bar; this timer keeps the UI
+// drawn (and resized) meanwhile.
+constexpr UINT_PTR kSizeMoveTimerId = 0x5A1;
+constexpr UINT kSizeMoveTimerMs = 15;
 // How long the loop keeps rendering after the last input while an item is hovered or focused: longer than
 // Dear ImGui's tooltip delays (0.30 s for the pointer, 0.40 s for keyboard / gamepad focus).
 constexpr double kTooltipSettleS = 0.6;
@@ -181,6 +185,7 @@ private:
     void ResizeSwapchain(uint32_t w, uint32_t h);
     void Rebuild();
     void RenderFrame();
+    void SizeMoveTick();
     void ReportPerf(bool final_report);
     void ShutdownD3D();
     void DestroyHostWindow();
@@ -208,6 +213,9 @@ private:
     bool programmatic_destroy_ = false;
     UINT pending_dpi_ = 0;        // set by WM_DPICHANGED, consumed on the loop
     bool pending_resize_ = false;  // set by WM_SIZE once the swapchain exists
+    bool loop_running_ = false;    // between the first and the last iteration of the frame loop
+    bool in_frame_ = false;        // inside RenderFrame (no nested frame from a timer message)
+    bool in_size_move_ = false;    // between WM_ENTERSIZEMOVE and WM_EXITSIZEMOVE
     WindowRequest last_request_;   // drag rects of the last rendered frame, for WM_NCHITTEST
 
     ComPtr<ID3D12Device> dev_;
@@ -455,6 +463,28 @@ LRESULT CALLBACK Host::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_SIZE:
         if (wp != SIZE_MINIMIZED && self->swap_) self->pending_resize_ = true;
+        break;
+    case WM_GETMINMAXINFO:
+        if (self->cfg_.resizable) {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+            mmi->ptMinTrackSize.x = LONG(std::lround(float(std::max(self->cfg_.min_width_dp, 1)) * self->scale_));
+            mmi->ptMinTrackSize.y = LONG(std::lround(float(std::max(self->cfg_.min_height_dp, 1)) * self->scale_));
+            return 0;
+        }
+        break;
+    case WM_ENTERSIZEMOVE:
+        self->in_size_move_ = true;
+        SetTimer(h, kSizeMoveTimerId, kSizeMoveTimerMs, nullptr);
+        return 0;
+    case WM_EXITSIZEMOVE:
+        self->in_size_move_ = false;
+        KillTimer(h, kSizeMoveTimerId);
+        return 0;
+    case WM_TIMER:
+        if (wp == kSizeMoveTimerId) {
+            self->SizeMoveTick();
+            return 0;
+        }
         break;
     case WM_DESTROY:
         // Programmatic teardown never posts WM_QUIT. An unexpected destroy ends the loop as an OS close;
@@ -745,16 +775,26 @@ void Host::Rebuild() {
     if (!scale_changed && !size_changed) return;
 
     WaitGpu();
-    // Release the backend's font texture/SRV *before* the game rebuilds the atlas, then recreate it.
-    ImGui_ImplDX12_InvalidateDeviceObjects();
+    // The font atlas changes only with the scale: release the backend's font texture and pipeline objects
+    // *before* the game rebuilds the atlas and recreate them after. A size-only change keeps them, so
+    // dragging a border stays cheap.
+    if (scale_changed) ImGui_ImplDX12_InvalidateDeviceObjects();
     if (size_changed) ResizeSwapchain(cw, ch);
     scale_ = new_scale;
     if (cb_.setup) {
         const ImVec2 size = ImVec2(float(width_), float(height_));
-        cb_.setup(SetupContext{ImGui::GetIO(), scale_, size, textures_, false, size});
+        cb_.setup(SetupContext{ImGui::GetIO(), scale_, size, textures_, false, size, scale_changed});
     }
-    ImGui_ImplDX12_CreateDeviceObjects();
-    Log("kit host: rebuild -> scale %.2f, %ux%u", double(scale_), width_, height_);
+    if (scale_changed) ImGui_ImplDX12_CreateDeviceObjects();
+    if (scale_changed || !in_size_move_) Log("kit host: rebuild -> scale %.2f, %ux%u", double(scale_), width_, height_);
+}
+
+// One step of the drag-time timer: adopt a new size or scale and draw, exactly as the frame loop would.
+void Host::SizeMoveTick() {
+    if (!loop_running_ || in_frame_ || quit_ || !hwnd_ || IsIconic(hwnd_)) return;
+    const bool changed = pending_dpi_ != 0 || pending_resize_;
+    if (changed) Rebuild();
+    if (changed || ui_kit::motion::AnyActive()) RenderFrame();
 }
 
 void Host::ReportPerf(bool final_report) {
@@ -776,6 +816,7 @@ void Host::ReportPerf(bool final_report) {
 }
 
 void Host::RenderFrame() {
+    in_frame_ = true;
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     if (capture_mode_) ImGui::GetIO().SetAppAcceptingEvents(true);  // the game's callbacks may queue input
@@ -795,6 +836,7 @@ void Host::RenderFrame() {
     f.display_size = f.size_px;  // client pixels are Dear ImGui display coordinates on this host
     f.textures = &textures_;
     f.native_window = hwnd_;
+    f.maximized = IsZoomed(hwnd_) != FALSE;
     t_last_frame_ = now;
 
     const Clock::time_point t_build = Clock::now();
@@ -882,8 +924,14 @@ void Host::RenderFrame() {
 
     if (req.quit) quit_ = true;
     const bool minimize = req.minimize;
+    const bool toggle_maximize = req.toggle_maximize && cfg_.resizable;
     last_request_ = std::move(req);
-    if (minimize && !quit_) ShowWindow(hwnd_, SW_MINIMIZE);
+    in_frame_ = false;
+    if (minimize && !quit_) {
+        ShowWindow(hwnd_, SW_MINIMIZE);
+    } else if (toggle_maximize && !quit_) {
+        ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+    }
 }
 
 void Host::ShutdownD3D() {
@@ -985,7 +1033,8 @@ RunResult Host::Run(bool* closed_by_os) {
         cb_.setup(SetupContext{io, scale_, size, textures_, true, size});
     }
 
-    ShowWindow(hwnd_, SW_SHOW);
+    // A maximized start resizes the window here; the first loop iteration then rebuilds for the new size.
+    ShowWindow(hwnd_, (cfg_.resizable && cfg_.start_maximized) ? SW_SHOWMAXIMIZED : SW_SHOW);
     UpdateWindow(hwnd_);
     t_open_ = Clock::now();
     t_last_frame_ = t_open_;
@@ -999,6 +1048,7 @@ RunResult Host::Run(bool* closed_by_os) {
     uint32_t frames_since_activity = 0;
     Clock::time_point t_activity = t_open_;
 
+    loop_running_ = true;
     while (!quit_) {
         uint32_t dispatched = 0;
         MSG msg{};
@@ -1047,6 +1097,8 @@ RunResult Host::Run(bool* closed_by_os) {
         if (frames_since_activity < kSettleFrames) ++frames_since_activity;
     }
 
+    loop_running_ = false;
+    if (hwnd_) KillTimer(hwnd_, kSizeMoveTimerId);
     ReportPerf(true);
 
     // ---- Teardown (order fixed real bugs; keep it) ----------------------------------------------------
