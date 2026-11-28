@@ -52,7 +52,7 @@ Nothing in the kit includes game or SDK headers. The game reaches the kit throug
 
 | Principle | Consequence |
 |---|---|
-| Fast | Page switches are instant. No splash, no intro. Almost nothing animates; what does is 60 to 180 ms. An idle launcher stops rendering three frames after the last activity. |
+| Fast | Page switches are instant. No splash, no intro. Almost nothing animates; what does is 60 to 180 ms. An idle launcher stops rendering shortly after the last activity. |
 | Calm | Dark neutral surfaces, one blurred backdrop, no decorative motion. Status is quiet until it matters. |
 | Gamepad-first | Every content control, Save and Exit are reachable with the D-pad; pages switch with the shoulder buttons; Start plays from any page; text entry is never required. 1280 x 800 is the reference size. |
 | Two accent roles | One fill colour that carries text and one indicator colour derive the whole theme (section 5). Contrast is enforced numerically, not by eye. |
@@ -617,7 +617,8 @@ true` go here.
 
 Kit: `bool SearchBox(const char* id, char* buffer, size_t capacity, const char* hint)`; index
 `SettingIndex` (`Clear`, `AddPage`, `Count`, `At`, `Query`); focus hand-off `RequestSettingFocus`,
-`IsSettingFocusPending`, `AnySettingFocusPending`, `ConsumeSettingFocus`, `SearchNewFrame` (all in
+`IsSettingFocusPending`, `AnySettingFocusPending`, `ConsumeSettingFocus`, `ClearSettingFocus` (call it at
+teardown so an unconsumed request cannot reach the next context that uses the kit), `SearchNewFrame` (all in
 `src/ui_kit/kit_search.h`).
 
 | Part | Value |
@@ -1011,16 +1012,20 @@ indicate activity, they are not decoration). The content fade is forced off.
 
 Hosts render a frame after any OS input or window event, while a mouse button is held, while text input
 is active, while `motion::AnyActive()` is true and while `host::Callbacks::needs_frame()` returns true;
-they keep rendering for 3 frames after the last such activity, then sleep until the next event. Unless
-`host::Config::always_render` (or a capture) is set. Widgets that animate without a tween (spinner,
+they keep rendering for 3 frames after the last such activity, and for up to 0.6 s while an item is hovered
+or holds visible focus (Dear ImGui shows a tooltip only after its delay has passed in rendered frames), then
+sleep until the next event. Unless `host::Config::always_render` (or a capture) is set. Widgets that animate without a tween (spinner,
 indeterminate progress) call `motion::RequestFrames`. Gamepad input and background work (update checks,
 media validation) do not wake the loop by themselves: the game reports them through `needs_frame`.
 
 Rules that keep screenshots deterministic:
 
 1. Captures run in `Clock::Settled`: every tween sits at its target, pulses are 0 and `Time()` is frozen.
-2. Hosts set `ImGuiConfigFlags_NoMouse` while capturing, so hover states never depend on where the
-   pointer happens to be.
+2. A capture MUST NOT depend on the desktop. While capturing, hosts set `ImGuiConfigFlags_NoMouse`, give
+   Dear ImGui a fixed frame time (`io.DeltaTime` = 1/60 s, so key repeat and tooltip delays count frames)
+   and drop every input event from the window system (pointer, keyboard, focus): they call
+   `io.SetAppAcceptingEvents(false)` and re-enable it only around the game's callbacks, so only input the
+   game queues itself, such as a scripted pad, reaches the UI.
 3. The backdrop is a pure function of brand, theme and size (`GenerateBackdrop`), dithered with a fixed 8
    x 8 ordered pattern.
 4. No clock times, dates, frame counters or random values in visible text.
@@ -1122,7 +1127,7 @@ confirms, whatever its printed label.
 | Y (top) | Y | triangle shape | X | Y | Tab |
 | LB / RB | LB / RB | L1 / R1 | L / R | L1 / R1 | PgUp / PgDn |
 | LT / RT | LT / RT | L2 / R2 | ZL / ZR | L2 / R2 | LT / RT |
-| Start | MENU | OPTIONS | + | MENU | F5 |
+| Start | MENU | OPTIONS | + | MENU | Enter |
 | Back | VIEW | CREATE | - | VIEW | Ctrl+F |
 
 Unknown names pass through as text ("F1", "Ctrl+F"). Shapes are vector-drawn inside the cap because the
@@ -1221,14 +1226,15 @@ backdrop instead (limitations).
 
 `host::RunResult host::Run(const host::Config&, const host::Callbacks&, void* native_instance = nullptr,
 bool* closed_by_os = nullptr)` creates the window, device, ImGui context and backends, runs the loop,
-captures, and tears down. `RunResult::InitFailed` means nothing was shown; the game then decides (start
-directly, or report).
+captures, and tears down. `RunResult::InitFailed` means nothing was shown; `RunResult::DeviceLost` means
+the renderer stopped working after the window was shown and the loop ended early (the Windows host checks
+`Present` for a removed or reset device). In both cases the game decides (start directly, or report).
 
 | Step | Host does | Callback |
 |---|---|---|
 | 1 | create the window at `width_dp x height_dp x scale` (2.4), the device and swapchain or renderer; an ImGui context with `io.IniFilename = nullptr`, keyboard and gamepad navigation flags and, while capturing, `ImGuiConfigFlags_NoMouse`; platform and renderer backends | `log` on failure |
 | 2 | build the `TextureBackend` | - |
-| 3 | first setup and window shown, before the first frame | `setup(SetupContext{io, scale, size_px, textures, first = true})`, `on_opened(width_px, height_px, scale)` (the relative order differs per host; a game MUST NOT depend on it) |
+| 3 | first setup and window shown, before the first frame | `setup(SetupContext{io, scale, size_px, textures, first = true, display_size})`, `on_opened(width_px, height_px, scale)` (the relative order differs per host; a game MUST NOT depend on it) |
 | 4 | loop: drain OS events; handle scale or size changes (9.4); renderer and platform backend `NewFrame` | `before_new_frame(io)` |
 | 5 | `ImGui::NewFrame`; | `frame(Frame)` returns `WindowRequest` |
 | 6 | `ImGui::Render`, render, present | - |
@@ -1236,10 +1242,14 @@ directly, or report).
 | 8 | idle when nothing to draw (6.5): wait for events at most 16 ms while a pad is connected, 100 ms otherwise; never render while minimized | `needs_frame()`, `pad_connected()` |
 | 9 | the loop ends on `WindowRequest::quit`, an OS close (`*closed_by_os = true`) or a finished capture | - |
 | 10 | GPU idle; the game releases its textures and pending input; leftover textures are destroyed | `on_before_teardown(TextureBackend&)` |
-| 11 | destroy the backends and the ImGui context, call `motion::Reset()`, destroy the device, then the window; drain quit and window events; return `Completed` | - |
+| 11 | destroy the backends and the ImGui context, call `motion::Reset()`, destroy the device, then the window; drain quit and window events; return `Completed` (or `DeviceLost`) | - |
 
 `Frame` provides `index` (frames rendered so far), `elapsed_s`, `delta_s` (0 on the first frame; pass to
-`motion::NewFrame`), `scale`, `size_px`, `textures`, `native_window` (HWND or `SDL_Window*`).
+`motion::NewFrame`), `scale`, `size_px`, `display_size`, `textures`, `native_window` (HWND or
+`SDL_Window*`). `size_px` is the framebuffer size in pixels; `display_size` is the window size in Dear ImGui
+display coordinates, the space the shell lays out in. They are equal except where the framebuffer is denser
+than the window (a high-density compositor on Linux): textures are baked at `size_px`, and rects computed in
+display coordinates are scaled by `size_px / display_size` first.
 `WindowRequest` returns `quit`, `minimize`, `drag_rect` and `no_drag_rects` (copied from `ShellResult`,
 in Dear ImGui display coordinates; the host converts them to native units).
 
@@ -1305,8 +1315,9 @@ on SDL's software renderer, and the blur is computed once instead of per frame.
 
 ```
 theme  = BuildTheme(brand, scale, textures.IsSoftware() ? Software : Gpu, Comfortable, reduced)
-layout = ComputeShellLayout(size_px, theme, shell_config)
+layout = ComputeShellLayout(display_size, theme, shell_config)
 n      = ChromeRects(layout, theme, shell_config, rects, 4)
+scale each rect by size_px / display_size               // a no-op unless the framebuffer is denser
 GenerateBackdrop(brand, theme, w, h, blur, image)  // or PrepareUserBackdrop(picture, ...), or fill surface_base
 ComposeChrome(image, theme, rects, n)
 if textures.Create(image, /*opaque=*/true, new_tex):
@@ -1331,8 +1342,8 @@ else:
 
 | Mode | Trigger | Behaviour |
 |---|---|---|
-| Single BMP | `--capture-launcher-bmp <path>` (`host::Config::capture_bmp`) | Settled clock (selected by the game, 6.3), no mouse, always rendering; after `capture_after_frames` (4) frames the host reads the frame back (Windows: the back buffer just presented, after a GPU wait; Linux: `SDL_RenderReadPixels` before present), writes it with `WriteBmp32`, calls `on_captured` and ends the loop |
-| Frame sequence | `--capture-launcher-sequence <dir>` + `--capture-launcher-frames N` (1..600, default 60) | FixedStep clock, always rendering, no mouse; frames written to `SequenceFramePath(dir, i)` (`frame_000.bmp`, ...); ends after N frames |
+| Single BMP | `--capture-launcher-bmp <path>` (`host::Config::capture_bmp`) | Settled clock (selected by the game, 6.3), no mouse, always rendering; after `capture_after_frames` (4) frames the host reads the frame back (Windows: the finished back buffer, after a GPU wait and before it is presented; Linux: `SDL_RenderReadPixels` before present), writes it with `WriteBmp32`, calls `on_captured` and ends the loop |
+| Frame sequence | `--capture-launcher-sequence <dir>` + `--capture-launcher-frames N` (1..600, default 60) | FixedStep clock, always rendering, no mouse; frames written to `SequenceFramePath(dir, i)` (`frame_000.bmp`, ...); ends after N frames. A sequence and a single BMP MAY be requested together: both are written and the loop ends when both are done |
 | Scripted input | `--launcher-nav-script "<script>"` | `ParsePadScript` / `PadScriptMask` produce the pad mask per frame: comma-separated `BUTTON@FRAME` or `BUTTON@FRAME+HOLD` (default hold 2), buttons UP DOWN LEFT RIGHT A B X Y L1 R1 START BACK, case-insensitive. The game treats a script as a connected pad and asks for frames until it has run out |
 
 A capture always ends as an Exit: the game ignores Play during a capture (logging it) and writes nothing.
@@ -1442,7 +1453,7 @@ The host owns steps 1, 4 and 5; the game glue owns the rest.
 | Tier | Gpu | Software (Gpu with a hardware `SDL_RENDER_DRIVER`) | Gpu (Software on a CPU device type) | Software |
 | Software fast path | - | after `ImGui::Render`, axis-aligned single-colour quads become `SDL_RenderFillRect` and 1:1 textured quads `SDL_RenderTexture`, emitted in draw order; glyphs, fringes and rounded shapes stay on the triangle path | - | as Linux |
 | Idle | `MsgWaitForMultipleObjectsEx`, 16 ms with a pad, 100 ms without | `SDL_WaitEventTimeout`, 16 / 100 ms | `SDL_WaitEventTimeout` | as Linux; the pad is polled through `needs_frame`, not OS events |
-| Capture readback | copy the presented back buffer to a readback buffer | `SDL_RenderReadPixels` before present | copy the swapchain image (needs transfer-source usage) to a host-visible buffer | as Linux |
+| Capture readback | copy the finished back buffer to a readback buffer before present | `SDL_RenderReadPixels` before present | copy the swapchain image (needs transfer-source usage) to a host-visible buffer | as Linux |
 | Window drag | `WM_NCHITTEST` from the drag rects | `SDL_SetWindowHitTest` only for a borderless window outside Gamescope with a drag rect (the reference glue sets none) | implementer's choice | none |
 | Window buttons | minimize, close | none | none | none |
 | Known limits | Alt+Enter disabled (`DXGI_MWA_NO_ALT_ENTER`) | no automatic high-DPI scaling; software renderer cost grows with blended area, hence the baked chrome and the fast path | font atlas recreation API differs per ImGui Vulkan backend version | the system browser may be hidden in the gaming session; external links also show the URL in the status bar |
@@ -1675,7 +1686,7 @@ hand-off); black-frame analysis is shared from `tools/test_m2_gameplay.py`. Resu
    sections 2 to 7 in the project's UI toolkit, keeping the pure layout function (2.5) and the theme
    derivation (5.2) as code, not as hand-copied colours.
 2. Implement `host::Run` for the renderer (for example SDL3 + Vulkan): window, device, ImGui context and
-   backends, the loop of 9.1 with render on demand (6.5), `NoMouse` while capturing, capture readback,
+   backends, the loop of 9.1 with render on demand (6.5), the capture rules of 6.5, capture readback,
    the scale and size rebuild of 9.4, and the teardown of 9.9.
 3. Implement `TextureBackend` (9.2) on that renderer and report `IsSoftware()` truthfully; the game picks
    the render tier from it.

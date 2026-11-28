@@ -102,3 +102,17 @@ Skimmed, not reviewed in depth:
 - `core.autocrlf` is `true` at system scope and not overridden for the repo or the SDK submodule. Git prints "LF will be replaced by CRLF" warnings for patched SDK files. The exported patch is currently clean (zero CR, matches the live diff), but this is fragile; `git -C XboxXBERecomp config core.autocrlf false` would make it robust. Not changed by this session.
 - `AGENTS.md` is untracked in the main checkout, so it does not exist in other worktrees or clones. `CLAUDE.md` refers to it as optional for that reason.
 - `tools/audit_release.py` Gate 1 scans **all refs**, so commits on `claude/*` branches are audited too. Commits from this worktree use the same noreply owner identity, and `CLAUDE.md`, this file and the commit trailer were checked against the audit's text scanner (zero hits).
+
+## 9. Status after the launcher redesign branch (`claude/game-launcher-redesign-a25ea8`, 2026-11-28)
+
+That branch rewrote the launcher and overlay UI code (see `handoff.md`). It was not a fix pass for this review, but it changes the status of the UI findings:
+
+| Finding | Status on that branch |
+|---|---|
+| L9 / §3: two host-path `.string()` calls in `ui_common.cpp` | Closed. The shortcut code moved to `ui_panels_tools.cpp` and uses `app::PathToUtf8`; no `.string()` / `.generic_string()` on a host path is left in `src/common/` or `src/ui_kit/`. |
+| §5: file-browser quick-jump list rebuilt every frame | Closed. `FileBrowserUi::RefreshQuickJumps()` runs on open and on navigation only. |
+| H1: F1 Controls tab re-locks its own mutex through `app::Save()` | Not fixed on the redesign branch (`DrawControlsSettingsPanel` keeps the `v1.2.2` locking and save flow; only its drawing changed). The fix lives on `claude/fix-review-high`; merging the two conflicts only in `settings_ui.cpp`, where the overlay's call becomes `mkb::DrawControlsSettingsPanel(false, &dirty)`. |
+| M10: `HasVisibleUi()` has side effects and is called twice per frame on D3D12 | Still open; the function body is unchanged. |
+| §5: launcher init failure is treated as "Exit" | Still open; `RunLauncher` returns `false` when the host cannot start, as before. |
+
+Line numbers elsewhere in this file refer to `ff3b1d2`; `ui_common.cpp`, `launcher_ui.cpp` and `settings_ui.cpp` are substantially different on the redesign branch.
