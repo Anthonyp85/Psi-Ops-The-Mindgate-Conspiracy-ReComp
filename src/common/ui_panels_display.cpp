@@ -6,7 +6,6 @@
 #include "common/ui_aspect.h"
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -89,40 +88,12 @@ const char* UiAspectSummary(ua::Mode m) {
 
 float Dp(float v) { return uk::T().dp(v); }
 
-// Widest control column a setting row in the current card can get (same rule as the kit's row layout). Call it
-// inside a card, outside a row.
-float RowControlMaxWidth() {
-    const float pad = uk::T().density == uk::Density::Compact ? Dp(12) : Dp(16);
-    const float inner = std::max(1.0f, ImGui::GetContentRegionAvail().x - pad);
-    float cw = std::clamp(0.42f * inner, Dp(240), Dp(380));
-    return std::min(cw, std::floor(inner * 0.6f));
-}
-
 void Tooltip(const char* text) {
     ImGui::BeginTooltip();
     ImGui::PushTextWrapPos(Dp(420));
     ImGui::TextUnformatted(text);
     ImGui::PopTextWrapPos();
     ImGui::EndTooltip();
-}
-
-// Read-only value row: the value in secondary text, clipped with an ellipsis to the control column. Hovering it
-// shows `tooltip` (or the full value when it was clipped).
-void ValueRow(const uk::SettingMeta& meta, const char* value, const char* tooltip) {
-    const float max_w = RowControlMaxWidth();
-    uk::BeginSettingRow(meta);
-    ImFont* f = uk::FontBody();
-    const float full_w = f->CalcTextSizeA(f->FontSize, FLT_MAX, 0.0f, value).x;
-    const float w = std::max(1.0f, std::min(std::ceil(full_w), max_w));
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    uk::draw::TextEllipsis(ImGui::GetWindowDrawList(), f, f->FontSize, p, ImGui::GetColorU32(uk::T().text_secondary),
-                           value, w);
-    ImGui::Dummy(ImVec2(w, f->FontSize));
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
-        const char* tip = (tooltip && *tooltip) ? tooltip : (full_w > w ? value : nullptr);
-        if (tip) Tooltip(tip);
-    }
-    uk::EndSettingRow();
 }
 
 // ---- Cards -------------------------------------------------------------------------------------------------
@@ -342,9 +313,9 @@ void DrawAdapterCard(const std::vector<app::GpuAdapterInfo>& gpus, bool in_game,
                 char value[224];
                 std::snprintf(value, sizeof(value), "%s, %llu MB VRAM", caps.adapter_name.c_str(),
                               (unsigned long long)(caps.dedicated_vram >> 20));
-                ValueRow(row, value, desc);
+                uk::ValueRow(row, value, uk::Icon::None, desc);
             } else {
-                ValueRow(row, caps.adapter_name.c_str(), desc);
+                uk::ValueRow(row, caps.adapter_name.c_str(), uk::Icon::None, desc);
             }
         }
     }

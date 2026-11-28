@@ -5,7 +5,6 @@
 #include "common/ui_common.h"
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -83,15 +82,6 @@ const uk::SettingMeta kActiveBackendRow = {"graphics.active_backend", "Active up
 
 float Dp(float v) { return uk::T().dp(v); }
 
-// Widest control column a setting row in the current card can get (same rule as the kit's row layout). Call it
-// inside a card, outside a row.
-float RowControlMaxWidth() {
-    const float pad = uk::T().density == uk::Density::Compact ? Dp(12) : Dp(16);
-    const float inner = std::max(1.0f, ImGui::GetContentRegionAvail().x - pad);
-    float cw = std::clamp(0.42f * inner, Dp(240), Dp(380));
-    return std::min(cw, std::floor(inner * 0.6f));
-}
-
 // Status-only row: an optional badge followed by an optional fact chip in the control column.
 void StatusRow(const uk::SettingMeta& meta, const char* badge, uk::Severity severity, const char* chip) {
     uk::BeginSettingRow(meta);
@@ -106,31 +96,6 @@ void StatusRow(const uk::SettingMeta& meta, const char* badge, uk::Severity seve
             ImGui::SetCursorPosY(y0);
         }
         uk::Chip(chip);
-    }
-    uk::EndSettingRow();
-}
-
-// Read-only value row: the value in secondary text, right-aligned, clipped with an ellipsis to the control
-// column. Hovering it shows `tooltip` (or the full value when it was clipped).
-void ValueRow(const uk::SettingMeta& meta, const char* value, const char* tooltip) {
-    const float max_w = RowControlMaxWidth();
-    uk::BeginSettingRow(meta);
-    ImFont* f = uk::FontBody();
-    const float full_w = f->CalcTextSizeA(f->FontSize, FLT_MAX, 0.0f, value).x;
-    const float w = std::max(1.0f, std::min(std::ceil(full_w), max_w));
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    uk::draw::TextEllipsis(ImGui::GetWindowDrawList(), f, f->FontSize, p, ImGui::GetColorU32(uk::T().text_secondary),
-                           value, w);
-    ImGui::Dummy(ImVec2(w, f->FontSize));
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
-        const char* tip = (tooltip && *tooltip) ? tooltip : (full_w > w ? value : nullptr);
-        if (tip) {
-            ImGui::BeginTooltip();
-            ImGui::PushTextWrapPos(Dp(420));
-            ImGui::TextUnformatted(tip);
-            ImGui::PopTextWrapPos();
-            ImGui::EndTooltip();
-        }
     }
     uk::EndSettingRow();
 }
@@ -315,7 +280,7 @@ void DrawUpscalingCard(const upscale::PluginProbe& probe, bool in_game, app::Set
                       st.render_w, st.render_h, st.vp_w, st.vp_h);
         uk::SettingMeta row = kActiveBackendRow;
         row.description = st.status_detail.empty() ? nullptr : st.status_detail.c_str();
-        ValueRow(row, value, st.status_detail.c_str());
+        uk::ValueRow(row, value, uk::Icon::None, st.status_detail.c_str());
     }
     uk::EndCard();
 }
