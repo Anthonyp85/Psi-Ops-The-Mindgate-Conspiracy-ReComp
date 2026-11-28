@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Launcher kit: shell. Draws the whole launcher frame around game-supplied pages: title bar, navigation
-// (rail or top tabs, one page registry), banners, page content with transitions, search, and the action
-// bar with the primary Play button. Core tier (Dear ImGui public API + standard library only).
+// Launcher kit: shell. Draws the whole launcher frame around game-supplied pages: title bar (with a compact
+// Play chip), navigation (centred pill tab strip or grouped rail, one page registry), banners, page content,
+// search, and a slim status bar with status text, a Save chip and input hints. The large Play button lives
+// in the game's first page, not in the shell. Core tier (Dear ImGui public API + standard library only).
 //
 // The shell owns no game state. Everything it needs arrives through ShellConfig, PageDesc and
 // ShellCallbacks; everything it decides leaves through ShellResult.
@@ -75,11 +76,11 @@ struct ShellCallbacks {
     std::function<bool()> can_play;
     // Short reason shown beside the Play button while can_play() is false. May return null.
     std::function<const char*()> play_blocked_reason;
-    std::function<bool()> is_dirty;  // unsaved changes: shows the Save button
+    std::function<bool()> is_dirty;  // unsaved changes: shows the Save chip in the status bar
     std::function<void()> on_save;
     std::function<void(std::vector<BannerSpec>&)> collect_banners;
     std::function<void(std::vector<TitleChip>&)> collect_title_chips;
-    // Left side of the action bar. Leave `text` empty for no status.
+    // Left side of the status bar. Leave `text` empty for no status.
     std::function<void(std::string& text, Severity& severity)> status_line;
     // Fired after the active page changes (e.g. to cancel a pending key-rebind capture).
     std::function<void(int from_page, int to_page)> on_page_changed;
@@ -87,9 +88,10 @@ struct ShellCallbacks {
 
 struct ShellConfig {
     const GameBrand* brand = nullptr;
-    NavLayout layout = NavLayout::Sidebar;
+    NavLayout layout = NavLayout::TopTabs;
     bool custom_titlebar = false;      // draw the title bar inside the client area (borderless window)
     bool show_window_buttons = false;  // minimize / close in the custom title bar
+    bool titlebar_play_chip = true;    // compact Play button in the title bar on every page
     bool show_search = true;
     bool show_hints = true;
     PadStyle pad_style = PadStyle::Xbox;

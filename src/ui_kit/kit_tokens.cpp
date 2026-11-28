@@ -280,7 +280,7 @@ Theme BuildTheme(const GameBrand& brand, float scale, RenderTier tier, Density d
         t.row_compact_height = 28.0f;
         t.titlebar_height = 32.0f;
         t.tabstrip_height = 34.0f;
-        t.footer_height = 48.0f;
+        t.footer_height = 26.0f;
         t.rail_width = 200.0f;
         t.rail_collapsed_width = 56.0f;
     }

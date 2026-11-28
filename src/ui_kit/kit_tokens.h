@@ -82,9 +82,9 @@ struct Theme {
     Tone good, warn, bad, info, neutral_tone;
 
     // Shape, in dp (multiply through dp()).
-    float radius_sm = 4.0f;
-    float radius_md = 8.0f;
-    float radius_lg = 12.0f;
+    float radius_sm = 6.0f;   // buttons, inputs
+    float radius_md = 8.0f;   // segmented tracks, popups
+    float radius_lg = 14.0f;  // cards
     float radius_pill = 999.0f;
     float border_width = 1.0f;
 
@@ -95,14 +95,14 @@ struct Theme {
     float type_display = 32.0f;
 
     // Component metrics, in dp.
-    float control_height = 36.0f;
-    float row_min_height = 56.0f;   // Comfortable setting row
+    float control_height = 32.0f;
+    float row_min_height = 48.0f;   // Comfortable setting row
     float row_compact_height = 34.0f;
-    float titlebar_height = 40.0f;
-    float rail_width = 240.0f;
-    float rail_collapsed_width = 72.0f;
-    float tabstrip_height = 44.0f;
-    float footer_height = 64.0f;
+    float titlebar_height = 36.0f;
+    float rail_width = 224.0f;
+    float rail_collapsed_width = 64.0f;
+    float tabstrip_height = 40.0f;  // pill track of the top tab strip
+    float footer_height = 30.0f;    // status bar (status text, input hints, version)
     float content_max_width = 920.0f;
 
     // Elevation
@@ -110,9 +110,9 @@ struct Theme {
     float shadow_alpha = 0.35f;
 
     // Motion durations in seconds. All zero when reduced_motion is set.
-    float dur_fast = 0.10f;
-    float dur_normal = 0.16f;
-    float dur_slow = 0.22f;
+    float dur_fast = 0.06f;    // hover and focus feedback
+    float dur_normal = 0.12f;  // selection pill, toggle knob, popups
+    float dur_slow = 0.18f;    // banners
 
     // dp -> pixels at this theme's scale, rounded to whole pixels.
     float dp(float v) const { return std::round(v * scale); }
