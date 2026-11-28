@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Launcher kit: shell. Draws the whole launcher frame around game-supplied pages: title bar (with a compact
 // Play chip), navigation (centred pill tab strip or grouped rail, one page registry), banners, page content,
-// search, and a slim status bar with status text, a Save chip and input hints. The large Play button lives
-// in the game's first page, not in the shell. Core tier (Dear ImGui public API + standard library only).
+// search, and a slim status bar with status text, a Save chip, input hints and (without window buttons) an
+// Exit chip. The large Play button lives in the game's first page, not in the shell. Core tier (Dear ImGui
+// public API + standard library only).
 //
 // The shell owns no game state. Everything it needs arrives through ShellConfig, PageDesc and
 // ShellCallbacks; everything it decides leaves through ShellResult.
+//
+// Input handled by the shell:
+//   gamepad   L1 / R1 previous / next page (wraps), Start plays when can_play(), Back toggles quick find
+//             (D-pad moves, A picks, B or Back closes, L1 / R1 jump between page groups).
+//   keyboard  Ctrl+Tab / Ctrl+Shift+Tab (and Ctrl+PgDn / Ctrl+PgUp) cycle pages, Ctrl+F focuses the search
+//             pill; in the pill Up / Down move through the results, Enter picks, Escape clears.
+// D-pad order: the page content, then the status bar's Save chip (while dirty) and Exit chip. Title-bar
+// controls, tab segments and rail items are pointer-only (they all have a gamepad equivalent above).
+// While ShellInput::modal_blocking is set, page switching, Start, search and quick find are suspended;
+// ShellState::requested still applies.
 
 #pragma once
 
@@ -89,8 +100,12 @@ struct ShellCallbacks {
 struct ShellConfig {
     const GameBrand* brand = nullptr;
     NavLayout layout = NavLayout::TopTabs;
-    bool custom_titlebar = false;      // draw the title bar inside the client area (borderless window)
-    bool show_window_buttons = false;  // minimize / close in the custom title bar
+    // The title bar is always drawn. True: it is also the window caption (borderless window with a client-drawn
+    // frame), so DrawShell returns it as ShellResult::drag_rect with every interactive element in
+    // no_drag_rects. False: the drag rect stays empty (system frame, or no window move at all).
+    bool custom_titlebar = false;
+    bool show_window_buttons = false;  // minimize / close at the right end of the title bar; when false the
+                                       // status bar shows an Exit chip instead
     bool titlebar_play_chip = true;    // compact Play button in the title bar on every page
     bool show_search = true;
     bool show_hints = true;
@@ -104,6 +119,12 @@ struct ShellConfig {
     // True when the fixed panes are already baked into `backdrop` (see ChromeRects); the shell then skips
     // drawing them live.
     bool chrome_baked = false;
+    // Fade the content column in over Theme::dur_normal after a page switch. Off: instant swap. Never animates
+    // when the motion clock is Settled or motion is reduced.
+    bool content_fade = false;
+    const char* play_label = "Play";              // title-bar Play chip
+    const char* search_hint = "Search settings";  // placeholder of the title-bar search pill
+    const char* quick_find_title = "Find a setting";
 };
 
 // Per-frame input the host or game has already edge-detected (see kit_pad.h).
@@ -128,6 +149,9 @@ struct ShellState {
     int prev_active = -1;
     bool index_built = false;
     SettingIndex index;
+    int search_cursor = 0;          // highlighted row of the search results list
+    uint64_t index_signature = 0;   // page count + settings tables the index was built from
+    int index_builds = 0;           // how many times the index was (re)built (diagnostics, tests)
 };
 
 // Rects are (x0, y0, x1, y1) in pixels. A zero-area rect means the region is absent.
@@ -137,10 +161,15 @@ struct ShellLayout {
     ImVec4 content{};
     ImVec4 footer{};
     bool rail_collapsed = false;
+    // The centred content column inside `content`: min(content_max_width, content width - 2 x 16 dp) wide,
+    // spanning the content region's height.
+    ImVec4 column{};
 };
 // Pure function of size, theme and config; used by both DrawShell and the backdrop bake.
 ShellLayout ComputeShellLayout(ImVec2 display_size_px, const Theme& theme, const ShellConfig& config);
-// Fills `out` with the fixed panes to bake into the backdrop. Returns the number written (<= max).
+// Fills `out` with the fixed panes to bake into the backdrop: the title bar and the status bar (full width,
+// rounding 0, Glass::Strong) and, in the Sidebar layout, the rail (Glass::Normal). The tab strip's track is
+// drawn by TabStrip and is not baked. Returns the number written (<= max; 0 when out is null).
 int ChromeRects(const ShellLayout& layout, const Theme& theme, const ShellConfig& config, ChromeRect* out,
                 int max);
 
@@ -148,7 +177,8 @@ struct ShellResult {
     bool play = false;
     bool exit = false;
     bool minimize = false;
-    // Window drag region and the interactive rects inside it, in client pixels (custom title bar only).
+    // Window drag region (the title bar) and the interactive rects inside it, in Dear ImGui display
+    // coordinates. Only with ShellConfig::custom_titlebar; otherwise empty.
     ImVec4 drag_rect{};
     std::vector<ImVec4> no_drag_rects;
 };
