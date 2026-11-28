@@ -46,11 +46,13 @@ void PadReset(uint16_t held, bool prime_held = true);
 // ImGui::NewFrame.
 void PadSyncBackendFlag(ImGuiIO& io, bool connected);
 
-// Feeds held buttons to ImGui (D-pad, A/B/X/Y, L1/R1) and returns the buttons pressed since the last
-// call as shell events. Call once per frame after ImGui::NewFrame.
+// Feeds held buttons to ImGui and returns the buttons pressed since the last call as shell events. Only
+// the D-pad, A (ImGuiKey_GamepadFaceDown) and B (ImGuiKey_GamepadFaceRight) reach ImGui. X, Y, L1 and R1
+// are never fed (in Dear ImGui v1.91.0 a held FaceLeft starts window switching and L1/R1 act as slider
+// tweak modifiers); L1/R1 still produce page_prev/page_next. Call once per frame after ImGui::NewFrame.
 PadEvents PadFeed(ImGuiIO& io, uint16_t held, bool connected);
 
-// Releases every key PadFeed may have set and un-primes the detector. Call when the UI closes.
+// Releases the keys PadFeed drives (D-pad, A, B) and un-primes the detector. Call when the UI closes.
 void PadRelease(ImGuiIO& io);
 
 // ---- Scripted input for motion review and tests -----------------------------------------------------

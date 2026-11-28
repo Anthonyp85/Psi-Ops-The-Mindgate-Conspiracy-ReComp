@@ -35,7 +35,7 @@ std::string OneOf(std::string_view raw, const char* const (&allowed)[N], const c
     return fallback;
 }
 
-constexpr const char* kLayouts[] = {"sidebar", "tabs"};
+constexpr const char* kLayouts[] = {"tabs", "sidebar"};
 constexpr const char* kBackdrops[] = {"procedural", "picture", "none"};
 constexpr const char* kBlurs[] = {"strong", "light", "off"};
 

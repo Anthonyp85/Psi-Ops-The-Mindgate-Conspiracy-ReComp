@@ -48,7 +48,7 @@ struct NavItem {
 // (pages are switched with the shoulder buttons); they remain clickable.
 int NavRail(const char* id, const NavItem* items, int count, int selected, float width_px);
 
-// Horizontal tab strip with a sliding underline. Returns the clicked index or -1.
+// Horizontal tab strip: a centred pill track with a sliding selection pill. Returns the clicked index or -1.
 int TabStrip(const char* id, const NavItem* items, int count, int selected);
 
 // ---- Page structure ---------------------------------------------------------------------------------

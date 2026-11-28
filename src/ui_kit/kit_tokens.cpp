@@ -146,16 +146,51 @@ ImU32 EnsureContrast(Lch c, ImU32 bg, float target, float alpha = 1.0f) {
     return FromLch(c, alpha);
 }
 
+// Opaque `c` if it already reaches `target` against `bg` (kept bit-exact), else its lightness raised.
+ImU32 LiftToContrast(ImU32 c, ImU32 bg, float target) {
+    c |= IM_COL32(0, 0, 0, 255);
+    return ContrastRatio(c, bg) >= target ? c : EnsureContrast(ToLch(c), bg, target);
+}
+
+// Text colours ContrastText chooses between.
+constexpr ImU32 kTextDark = IM_COL32(14, 16, 20, 255);
+constexpr ImU32 kTextLight = IM_COL32(250, 251, 252, 255);
+
+// Fill accent that carries text: returns `fill` unchanged when near-black or near-white text already
+// reaches `target` on it. Otherwise moves its OKLCH lightness by the smallest step that lets one of them
+// pass (darker when near-white reads better, lighter when near-black does), keeping hue and chroma
+// (FromLch only drops chroma when the new lightness is out of gamut). *nudge receives the signed change.
+ImU32 FitFillForText(ImU32 fill, float target, float* nudge) {
+    *nudge = 0.0f;
+    const float on_dark = ContrastRatio(kTextDark, fill), on_light = ContrastRatio(kTextLight, fill);
+    if (std::max(on_dark, on_light) >= target) return fill;
+    const bool darken = on_light >= on_dark;
+    const ImU32 text = darken ? kTextLight : kTextDark;
+    const Lch c = ToLch(fill);
+    constexpr float kStep = 0.0005f;
+    for (int i = 1; i <= 2000; ++i) {
+        Lch n = c;
+        n.L = Clamp01(c.L + (darken ? -kStep : kStep) * float(i));
+        const ImU32 col = FromLch(n);
+        if (ContrastRatio(text, col) >= target || n.L <= 0.0f || n.L >= 1.0f) {
+            *nudge = n.L - c.L;
+            return col;
+        }
+    }
+    return fill;  // unreachable: L = 0 or 1 always passes against the opposite text colour
+}
+
 constexpr float kDeg = 3.14159265358979323846f / 180.0f;
 
 // Neutral ramp lightness steps (OKLab L). Wider gaps toward the light end, where text and icons live;
 // tight gaps at the dark end, where surfaces stack.
 constexpr float kRampL[10] = {0.145f, 0.185f, 0.225f, 0.270f, 0.335f, 0.425f, 0.540f, 0.660f, 0.790f, 0.915f};
 
-// Accent presets. Names and values are the kit's own.
+// Accent presets. Names and values are the kit's own. Each one already gives text_on_accent >= 4.5:1, so
+// BuildTheme uses it unadjusted.
 const AccentSwatch kSwatches[] = {
     {"glacier", "Glacier Cyan", IM_COL32(64, 216, 245, 255)},
-    {"ember", "Ember Red", IM_COL32(222, 64, 70, 255)},
+    {"ember", "Ember Red", IM_COL32(226, 68, 72, 255)},
     {"brass", "Brass Gold", IM_COL32(214, 168, 72, 255)},
     {"orchid", "Orchid Violet", IM_COL32(160, 112, 240, 255)},
     {"moss", "Moss Green", IM_COL32(104, 196, 118, 255)},
@@ -252,20 +287,28 @@ Theme BuildTheme(const GameBrand& brand, float scale, RenderTier tier, Density d
     t.text_tertiary = EnsureContrast({0.640f, text_c, hue}, ref, 3.0f);
     t.text_disabled = FromLch({0.480f, text_c, hue});
 
-    // Accent family.
-    t.accent = accent;
-    if (acc.L > 0.92f) {
+    // Fill accent: carries text, so text_on_accent must reach 4.5:1 on it. A mid-lightness brand accent
+    // that fails with both near-black and near-white text is nudged in lightness (hue and chroma kept).
+    float fill_nudge = 0.0f;
+    t.accent = FitFillForText(accent, 4.5f, &fill_nudge);
+    const Lch fill = fill_nudge != 0.0f ? ToLch(t.accent) : acc;
+    if (fill.L > 0.92f) {
         // Near-white accent cannot get lighter; hover dims slightly instead so the state stays visible.
-        t.accent_hover = FromLch({acc.L - 0.05f, acc.C, hue});
-        t.accent_pressed = FromLch({acc.L - 0.13f, acc.C, hue});
+        t.accent_hover = FromLch({fill.L - 0.05f, fill.C, fill.h});
+        t.accent_pressed = FromLch({fill.L - 0.13f, fill.C, fill.h});
     } else {
-        t.accent_hover = FromLch({std::min(1.0f, acc.L + 0.06f), acc.C, hue});
-        t.accent_pressed = FromLch({std::max(0.0f, acc.L - 0.08f), acc.C, hue});
+        t.accent_hover = FromLch({std::min(1.0f, fill.L + 0.06f), fill.C, fill.h});
+        t.accent_pressed = FromLch({std::max(0.0f, fill.L - 0.08f), fill.C, fill.h});
     }
-    // The wash uses an accent lifted to at least mid lightness, so a very dark accent still shows.
-    t.accent_subtle = FromLch({std::max(acc.L, 0.62f), acc.C, hue}, 0.18f);
-    t.focus_ring = EnsureContrast({std::max(acc.L + 0.10f, 0.80f), std::min(acc.C, 0.16f), hue}, ref, 3.0f);
-    t.text_on_accent = ContrastText(accent);
+    t.text_on_accent = ContrastText(t.accent);
+
+    // Indicator accent: the brand's explicit colour, or the accent lifted to OKLCH L ~0.82 (same hue;
+    // FromLch keeps the chroma within gamut). Either way at least 3:1 against the reference surface.
+    t.accent_bright = brand.accent_bright != 0
+                          ? LiftToContrast(brand.accent_bright, ref, 3.0f)
+                          : EnsureContrast({std::max(acc.L, 0.82f), acc.C, hue}, ref, 3.0f);
+    t.focus_ring = LiftToContrast(t.accent_bright, ref, 3.0f);
+    t.accent_subtle = WithAlpha(t.accent_bright, 0.14f);
 
     // Semantic tones: fixed hues, independent of the accent.
     t.good = MakeTone(148.0f, 0.15f, ref);
@@ -314,7 +357,7 @@ void ApplyToImGuiStyle(const Theme& t, ImGuiStyle& style) {
     // Frame height = font size + 2 * FramePadding.y, sized to land near Theme::control_height.
     const float pad_y = std::max(2.0f, std::floor((t.control_height - t.type_body) * 0.5f));
     style.FramePadding = v2(compact ? 8.0f : 12.0f, pad_y);
-    style.FrameRounding = t.dp(t.radius_md);
+    style.FrameRounding = t.dp(t.radius_sm);  // matches kit-drawn controls; popups keep radius_md
     style.FrameBorderSize = 0.0f;
     style.ItemSpacing = compact ? v2(8, 5) : v2(10, 8);
     style.ItemInnerSpacing = compact ? v2(6, 4) : v2(8, 6);
@@ -338,6 +381,10 @@ void ApplyToImGuiStyle(const Theme& t, ImGuiStyle& style) {
     ImVec4* c = style.Colors;
     auto set = [&](ImGuiCol idx, ImU32 col) { c[idx] = ImGui::ColorConvertU32ToFloat4(col); };
     const ImU32 none = WithAlpha(t.surface_base, 0.0f);
+    // Indicator colours (marks drawn on surfaces, never behind text) use accent_bright; `bright_hi` is its
+    // second, lighter shade for active / hovered indicators. Fills that carry text keep `accent`.
+    const ImU32 bright = t.accent_bright;
+    const ImU32 bright_hi = Mix(t.accent_bright, IM_COL32(255, 255, 255, 255), 0.25f);
 
     set(ImGuiCol_Text, t.text_primary);
     set(ImGuiCol_TextDisabled, t.text_disabled);
@@ -357,9 +404,9 @@ void ApplyToImGuiStyle(const Theme& t, ImGuiStyle& style) {
     set(ImGuiCol_ScrollbarGrab, t.neutral[4]);
     set(ImGuiCol_ScrollbarGrabHovered, t.neutral[5]);
     set(ImGuiCol_ScrollbarGrabActive, t.neutral[6]);
-    set(ImGuiCol_CheckMark, t.accent);
-    set(ImGuiCol_SliderGrab, t.accent);
-    set(ImGuiCol_SliderGrabActive, t.accent_pressed);
+    set(ImGuiCol_CheckMark, bright);
+    set(ImGuiCol_SliderGrab, bright);
+    set(ImGuiCol_SliderGrabActive, bright_hi);
     set(ImGuiCol_Button, t.raised);
     set(ImGuiCol_ButtonHovered, t.raised_hover);
     set(ImGuiCol_ButtonActive, t.raised_active);
@@ -375,23 +422,23 @@ void ApplyToImGuiStyle(const Theme& t, ImGuiStyle& style) {
     set(ImGuiCol_TabHovered, t.raised_hover);
     set(ImGuiCol_Tab, t.neutral[2]);
     set(ImGuiCol_TabSelected, Mix(t.raised_active, t.accent, 0.16f));
-    set(ImGuiCol_TabSelectedOverline, t.accent);
+    set(ImGuiCol_TabSelectedOverline, bright);
     set(ImGuiCol_TabDimmed, t.neutral[1]);
     set(ImGuiCol_TabDimmedSelected, t.raised);
-    set(ImGuiCol_TabDimmedSelectedOverline, WithAlpha(t.accent, 0.50f));
+    set(ImGuiCol_TabDimmedSelectedOverline, WithAlpha(bright, 0.50f));
     set(ImGuiCol_PlotLines, t.text_secondary);
-    set(ImGuiCol_PlotLinesHovered, t.accent_hover);
-    set(ImGuiCol_PlotHistogram, t.accent);
-    set(ImGuiCol_PlotHistogramHovered, t.accent_hover);
+    set(ImGuiCol_PlotLinesHovered, bright_hi);
+    set(ImGuiCol_PlotHistogram, bright);
+    set(ImGuiCol_PlotHistogramHovered, bright_hi);
     set(ImGuiCol_TableHeaderBg, t.neutral[2]);
     set(ImGuiCol_TableBorderStrong, t.neutral[4]);
     set(ImGuiCol_TableBorderLight, t.neutral[3]);
     set(ImGuiCol_TableRowBg, none);       // intentional: even rows show the pane
     set(ImGuiCol_TableRowBgAlt, t.glass_subtle);
-    set(ImGuiCol_TextLink, t.focus_ring);
+    set(ImGuiCol_TextLink, bright);
     set(ImGuiCol_TextSelectedBg, WithAlpha(t.accent, 0.35f));
-    set(ImGuiCol_DragDropTarget, t.focus_ring);
-    set(ImGuiCol_NavHighlight, t.focus_ring);
+    set(ImGuiCol_DragDropTarget, bright);
+    set(ImGuiCol_NavHighlight, t.focus_ring);  // focus ring: derived from accent_bright
     set(ImGuiCol_NavWindowingHighlight, WithAlpha(t.text_primary, 0.70f));
     set(ImGuiCol_NavWindowingDimBg, MulAlpha(t.overlay_scrim, 0.6f));
     set(ImGuiCol_ModalWindowDimBg, t.overlay_scrim);
@@ -422,10 +469,8 @@ ImU32 MulAlpha(ImU32 c, float factor) {
 }
 
 ImU32 ContrastText(ImU32 background) {
-    const ImU32 dark = IM_COL32(14, 16, 20, 255);
-    const ImU32 light = IM_COL32(250, 251, 252, 255);
     const ImU32 bg = background | IM_COL32(0, 0, 0, 255);
-    return ContrastRatio(dark, bg) >= ContrastRatio(light, bg) ? dark : light;
+    return ContrastRatio(kTextDark, bg) >= ContrastRatio(kTextLight, bg) ? kTextDark : kTextLight;
 }
 
 float RelativeLuminance(ImU32 c) {

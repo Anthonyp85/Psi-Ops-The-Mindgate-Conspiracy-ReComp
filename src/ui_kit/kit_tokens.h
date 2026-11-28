@@ -26,12 +26,13 @@ struct GameBrand {
     const char* short_title = "";    // compact form for narrow layouts
     const char* version_label = "";  // e.g. "v1.2.3"
     const char* cta_label = "PLAY";  // primary action label
+    // Fill accent: the colour of surfaces that carry text (primary buttons, the on-state of toggles).
+    // BuildTheme may nudge its lightness so text on it reaches 4.5:1.
     ImU32 accent = IM_COL32(64, 216, 245, 255);
+    ImU32 accent_bright = 0;         // indicator colour; 0 derives it by lightening the accent
     float tint_strength = 0.35f;     // 0..1: how far the accent tints neutral surfaces and glass
     BackdropMotif motif = BackdropMotif::Waves;
     uint32_t seed = 1;               // deterministic backdrop variation
-    // Optional navigation group captions, in page-group order. Null entries fall back to the kit defaults.
-    const char* group_labels[4] = {nullptr, nullptr, nullptr, nullptr};
 };
 
 // Foreground / background / border triple for semantic status colours.
@@ -71,12 +72,15 @@ struct Theme {
     ImU32 text_disabled = 0;
     ImU32 text_on_accent = 0;
 
-    // Accent
+    // Accent. Two colours: `accent` is the FILL that carries text (text_on_accent reaches 4.5:1 on it);
+    // `accent_bright` is the INDICATOR (slider fill and knob, navigation mark, focus ring, links, progress),
+    // at least 3:1 against the reference surface.
     ImU32 accent = 0;
     ImU32 accent_hover = 0;
     ImU32 accent_pressed = 0;
-    ImU32 accent_subtle = 0;  // low-alpha accent wash (selected nav item, active preset)
-    ImU32 focus_ring = 0;
+    ImU32 accent_subtle = 0;  // low-alpha wash of accent_bright (selected nav item, active preset)
+    ImU32 accent_bright = 0;  // indicator colour (see above)
+    ImU32 focus_ring = 0;     // derived from accent_bright
 
     // Semantic
     Tone good, warn, bad, info, neutral_tone;

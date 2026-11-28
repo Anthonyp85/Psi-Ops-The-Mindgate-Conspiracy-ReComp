@@ -9,7 +9,7 @@
 namespace launcher_prefs {
 
 struct Prefs {
-    std::string layout = "sidebar";       // sidebar | tabs
+    std::string layout = "tabs";          // tabs | sidebar
     std::string accent;                   // accent id; empty = theme default
     bool reduced_motion = false;
     std::string backdrop = "procedural";  // procedural | picture | none

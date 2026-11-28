@@ -16,7 +16,10 @@ namespace ui_kit::motion {
 enum class Clock : uint8_t {
     RealTime,   // wall-clock delta per frame (clamped)
     FixedStep,  // Config::fixed_dt per frame, regardless of wall time
-    Settled,    // tweens return their target immediately; AnyActive() is always false
+    // Tweens return their target immediately and AnyActive() is always false. The clock is FROZEN:
+    // Time() keeps the value it had when Settled was selected (0 after Reset()) and DeltaTime() is 0, so
+    // anything drawn from Time() (spinners, indeterminate bars) is identical in every capture.
+    Settled,
 };
 
 enum class Ease : uint8_t { Linear, OutCubic, InOutSine, OutBack };
@@ -24,8 +27,8 @@ enum class Ease : uint8_t { Linear, OutCubic, InOutSine, OutBack };
 struct Config {
     Clock clock = Clock::RealTime;
     float fixed_dt = 1.0f / 60.0f;
-    // Reduced motion: tweens snap to target like Settled, but Time() keeps advancing so progress
-    // indicators still move.
+    // Reduced motion: tweens snap to target like Settled, but unlike Settled the clock keeps running
+    // (Time() advances under RealTime / FixedStep as usual) so progress indicators still move.
     bool reduced = false;
 };
 
@@ -33,10 +36,12 @@ void Configure(const Config& cfg);
 const Config& GetConfig();
 
 // Call once per frame, right after ImGui::NewFrame(). real_dt is the wall-clock frame time in seconds;
-// it is clamped to 1/15 s so a stalled frame (modal dialog, debugger) cannot jump animations.
+// it is clamped to 1/15 s so a stalled frame (modal dialog, debugger) cannot jump animations. FixedStep
+// ignores real_dt and advances by Config::fixed_dt; Settled ignores it and does not advance at all.
 void NewFrame(double real_dt);
 
-// Animation time in seconds since Reset(), and the delta applied this frame. Both follow the clock mode.
+// Animation time in seconds since Reset(), and the delta applied this frame. Both follow the clock mode:
+// RealTime and FixedStep advance, Settled is frozen (Time() constant, DeltaTime() 0).
 double Time();
 float DeltaTime();
 

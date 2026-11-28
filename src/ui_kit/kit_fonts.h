@@ -12,11 +12,12 @@
 namespace ui_kit {
 
 struct FontSet {
-    ImFont* body = nullptr;         // Theme::type_body, regular, icons merged
-    ImFont* body_strong = nullptr;  // Theme::type_body, semibold
-    ImFont* caption = nullptr;      // Theme::type_caption, regular
-    ImFont* title = nullptr;        // Theme::type_title, semibold, icons merged
-    ImFont* display = nullptr;      // Theme::type_display, semibold (optional)
+    ImFont* body = nullptr;            // Theme::type_body, regular, icons merged
+    ImFont* body_strong = nullptr;     // Theme::type_body, semibold
+    ImFont* caption = nullptr;         // Theme::type_caption, regular
+    ImFont* caption_strong = nullptr;  // Theme::type_caption, semibold (section labels, key caps; no icons)
+    ImFont* title = nullptr;           // Theme::type_title, semibold, icons merged
+    ImFont* display = nullptr;         // Theme::type_display, semibold (optional)
     bool has_icons = false;
 };
 
@@ -42,6 +43,7 @@ const FontSet& F();
 ImFont* FontBody();
 ImFont* FontStrong();
 ImFont* FontCaption();
+ImFont* FontCaptionStrong();  // falls back to FontCaption()
 ImFont* FontTitle();
 ImFont* FontDisplay();
 

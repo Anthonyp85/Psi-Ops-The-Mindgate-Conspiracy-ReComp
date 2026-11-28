@@ -92,7 +92,7 @@ constexpr float kIconCentreRatio = 448.0f / 1024.0f;
 constexpr float kIconSizeRatio = 1.0f;
 
 // Horizontal oversampling sharpens small sizes; large sizes do not need it and would bloat the atlas
-// (all five faces with icons pack into a 1024 x 1024 atlas at scale 2.5).
+// (all six faces with icons pack into a 1024 x 1024 atlas at scale 2.5).
 int OversampleFor(float px) { return px <= 24.0f ? 2 : 1; }
 
 float Px(float dp, float scale) {
@@ -171,6 +171,7 @@ bool LoadFonts(ImFontAtlas* atlas, float scale, const FontOptions& options, Font
     if (icons) MergeIcons(atlas, body_px);
     set.body_strong = AddText(atlas, semibold, body_px, "Inter SemiBold");
     set.caption = AddText(atlas, regular, caption_px, "Inter Regular");
+    set.caption_strong = AddText(atlas, semibold, caption_px, "Inter SemiBold");
     set.title = AddText(atlas, semibold, title_px, "Inter SemiBold");
     if (icons) MergeIcons(atlas, title_px);
     if (options.display_size) set.display = AddText(atlas, semibold, display_px, "Inter SemiBold");
@@ -185,6 +186,7 @@ const FontSet& F() { return g_fonts ? *g_fonts : kNoFonts; }
 ImFont* FontBody() { return F().body ? F().body : ImGui::GetFont(); }
 ImFont* FontStrong() { return F().body_strong ? F().body_strong : FontBody(); }
 ImFont* FontCaption() { return F().caption ? F().caption : FontBody(); }
+ImFont* FontCaptionStrong() { return F().caption_strong ? F().caption_strong : FontCaption(); }
 ImFont* FontTitle() { return F().title ? F().title : FontStrong(); }
 ImFont* FontDisplay() { return F().display ? F().display : FontTitle(); }
 

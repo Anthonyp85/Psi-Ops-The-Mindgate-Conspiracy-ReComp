@@ -179,7 +179,9 @@ const Config& GetConfig() { return g_cfg; }
 
 void NewFrame(double real_dt) {
     double dt;
-    if (g_cfg.clock == Clock::FixedStep) {
+    if (g_cfg.clock == Clock::Settled) {
+        dt = 0.0;  // frozen clock: anything drawn from Time() is identical on every frame
+    } else if (g_cfg.clock == Clock::FixedStep) {
         dt = double(g_cfg.fixed_dt);
         if (!(dt > 0.0)) dt = 0.0;
     } else {

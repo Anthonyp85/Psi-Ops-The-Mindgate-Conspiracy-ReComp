@@ -20,13 +20,13 @@ struct KeyMap {
     ImGuiKey key;
 };
 
-// Held-state keys PadFeed drives. START and BACK are shell events only, never ImGui keys.
+// Held-state keys PadFeed drives: the D-pad, A (activate) and B (cancel) only. X, Y, L1, R1, START and
+// BACK never reach ImGui: in v1.91.0 a held FaceLeft starts window switching and L1/R1 are slider tweak
+// modifiers, while the shell consumes L1/R1 (page switching), START and BACK itself.
 constexpr KeyMap kKeyMap[] = {
     {kPadUp, ImGuiKey_GamepadDpadUp},       {kPadDown, ImGuiKey_GamepadDpadDown},
     {kPadLeft, ImGuiKey_GamepadDpadLeft},   {kPadRight, ImGuiKey_GamepadDpadRight},
     {kPadA, ImGuiKey_GamepadFaceDown},      {kPadB, ImGuiKey_GamepadFaceRight},
-    {kPadX, ImGuiKey_GamepadFaceLeft},      {kPadY, ImGuiKey_GamepadFaceUp},
-    {kPadL1, ImGuiKey_GamepadL1},           {kPadR1, ImGuiKey_GamepadR1},
 };
 
 struct ButtonName {
