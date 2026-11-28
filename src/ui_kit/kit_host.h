@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Launcher kit: host loop. One implementation per platform/renderer creates the window, the device, the
+// Dear ImGui context and backends, runs the frame loop (render on demand), handles capture, and tears
+// everything down. Host tier: implementations include platform, renderer and ImGui backend headers; this
+// header itself stays platform-neutral.
+//
+// Provided implementations:
+//   kit_host_win32_d3d12.cpp   Windows, Win32 window + dedicated D3D12 device
+//   kit_host_sdl_renderer.cpp  Linux, SDL3 window + SDL_Renderer (software by default)
+// A Vulkan-only project supplies its own file implementing the same Run().
+//
+// Teardown contract (order matters, see the spec's host checklist): the loop ends -> on_before_teardown
+// -> backends and ImGui context destroyed -> device and window destroyed -> pending quit/window events
+// drained so the game's own window does not see them -> Run returns.
+
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include <imgui.h>
+
+#include "kit_backdrop.h"
+
+namespace ui_kit::host {
+
+struct Config {
+    std::string title_utf8;
+    std::string window_class = "UiKitLauncherWnd";  // Windows only
+    int icon_resource_id = 1;                        // Windows only
+
+    // Client size in dp at scale 1. Windows multiplies by the monitor DPI scale and clamps to the work area.
+    int width_dp = 1280;
+    int height_dp = 800;
+    float forced_scale = 0.0f;  // > 0 overrides the automatic scale (tests, high-DPI review)
+
+    bool custom_frame = true;   // Windows: borderless window, client-drawn title bar
+    bool borderless = false;    // Linux: SDL_WINDOW_BORDERLESS (Steam Deck / Gamescope)
+    bool resizable = false;
+
+    float clear_rgb[3] = {0.045f, 0.062f, 0.090f};
+
+    // Screenshot of the settled UI after `capture_after_frames` frames, then the loop ends.
+    std::filesystem::path capture_bmp;
+    uint32_t capture_after_frames = 4;
+    // Frame-sequence capture: writes `capture_seq_frames` consecutive frames into the directory, then
+    // the loop ends. Implies always_render.
+    std::filesystem::path capture_seq_dir;
+    uint32_t capture_seq_frames = 0;
+
+    bool always_render = false;  // disable render-on-demand (capture, autoplay, perf measurement)
+    bool perf_log = false;       // log average build / render / present times every 120 frames
+};
+
+// Passed to Callbacks::setup at startup and again whenever the scale or framebuffer size changes.
+struct SetupContext {
+    ImGuiIO& io;
+    float scale;
+    ImVec2 size_px;
+    TextureBackend& textures;
+    bool first;  // false on a rebuild (the host has already released the backend's font texture)
+};
+
+struct Frame {
+    uint32_t index = 0;       // frames rendered so far
+    double elapsed_s = 0.0;   // wall time since the window opened
+    double delta_s = 0.0;     // wall time since the previous rendered frame
+    float scale = 1.0f;
+    ImVec2 size_px{};
+    TextureBackend* textures = nullptr;
+    void* native_window = nullptr;  // HWND or SDL_Window*
+};
+
+// What the UI asks of the window this frame.
+struct WindowRequest {
+    bool quit = false;      // end the loop (Play or Exit was chosen)
+    bool minimize = false;
+    // Custom-frame hit testing, client pixels: dragging inside drag_rect moves the window, except over
+    // the no_drag_rects (buttons, search box).
+    ImVec4 drag_rect{};
+    std::vector<ImVec4> no_drag_rects;
+};
+
+struct Callbacks {
+    // Build fonts, apply the style, create textures. Must be callable repeatedly.
+    std::function<void(const SetupContext&)> setup;
+    // Build one ImGui frame. Called between ImGui::NewFrame and ImGui::Render.
+    std::function<WindowRequest(const Frame&)> frame;
+    // Polled while idle: return true to render another frame (gamepad activity, background work).
+    std::function<bool()> needs_frame;
+    // True while a gamepad is connected (idle wait uses a shorter timeout so presses are seen promptly).
+    std::function<bool()> pad_connected;
+    std::function<void(int width_px, int height_px, float scale)> on_opened;
+    std::function<void(const std::filesystem::path& path, int width_px, int height_px, bool ok)> on_captured;
+    // The loop has ended; ImGui and the device are still alive. Release textures, cancel pending input.
+    std::function<void(TextureBackend&)> on_before_teardown;
+    // Diagnostics (window creation failures, perf log). May be null.
+    std::function<void(const char* message)> log;
+};
+
+enum class RunResult : uint8_t {
+    Completed,     // the loop ran and ended normally (UI request, OS close, or capture finished)
+    InitFailed,    // window, device or renderer could not be created; nothing was shown
+};
+
+// Runs the launcher window until the UI or the OS ends it. `native_instance` is the HINSTANCE on Windows
+// and ignored elsewhere. `closed_by_os` (optional) is set when the user closed the window from outside.
+RunResult Run(const Config& config, const Callbacks& callbacks, void* native_instance = nullptr,
+              bool* closed_by_os = nullptr);
+
+}  // namespace ui_kit::host
