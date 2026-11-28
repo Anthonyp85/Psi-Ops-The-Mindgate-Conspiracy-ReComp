@@ -1077,7 +1077,9 @@ void Draw(double fps) {
             } else if (tab == 2) {
                 ui_common::DrawAudioPanel(dirty);
             } else if (tab == kTabControls) {
-                mkb::DrawControlsSettingsPanel(true, &dirty);
+                // auto_save=false: the overlay's own `if (dirty) app::Save()` below is the single save for this
+                // frame; saving inside the panel as well would write settings.toml twice.
+                mkb::DrawControlsSettingsPanel(false, &dirty);
                 ui_common::DrawInGameControlsOptionsPanel(dirty);
             } else if (tab == kTabDiagnostics) {
                 ui_common::DrawUpdatesDiagnosticsSection(
