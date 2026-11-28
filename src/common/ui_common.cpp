@@ -789,13 +789,14 @@ void DrawToolsDiagnosticsPanel(const upscale::PluginProbe& probe, bool in_game, 
     ImGui::Text("Shader/PSO Disk Cache: %s | Shaders: %u | PSOs: %u | Size: %.2f MB",
                 cs.enabled ? "Enabled" : "Standby", cs.shaders, cs.psos, double(cs.disk_bytes) / (1024.0 * 1024.0));
     ImGui::Text("Recommended Parallel Recompile Workers: %u", app::RecommendedCompileJobs());
-    ImGui::Text("Executable Directory: %s", app::ExeDir().string().c_str());
+    const std::string exe_dir_utf8 = app::PathToUtf8(app::ExeDir());
+    ImGui::Text("Executable Directory: %s", exe_dir_utf8.c_str());
 
     if (ImGui::Button("Create Desktop / App Shortcut")) {
         fs::path out_lnk;
         std::string err;
         if (app::CreateShortcut({}, out_lnk, err)) {
-            action_status = "Shortcut created: " + out_lnk.string();
+            action_status = "Shortcut created: " + app::PathToUtf8(out_lnk);
         } else {
             action_status = "Shortcut error: " + err;
         }

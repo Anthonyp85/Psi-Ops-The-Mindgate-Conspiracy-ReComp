@@ -355,7 +355,7 @@ void EmitStateLogLineLocked(RecorderState& st, uint64_t frame_id, uint64_t ts_us
     const char* mode_s = st.replay_active.load(std::memory_order_relaxed)
                              ? "replay"
                              : (st.record_active.load(std::memory_order_relaxed) ? "record" : "live");
-    if (st.replay_active.load(std::memory_order_relaxed)) ms.mkb_hook_bypassed = true;
+    if (ShouldBypassMkb()) ms.mkb_hook_bypassed = true;
 
     const input::Pad& p0 = st.replay_active.load(std::memory_order_relaxed) ? st.active_replay_pad[0] : st.last_logged_pad0;
     uint16_t rl = std::max(st.rumble_l.load(std::memory_order_relaxed),
@@ -520,7 +520,7 @@ void SetMkbStateCallback(MkbStateCallback cb) { St().mkb_cb.store(cb, std::memor
 bool IsRecordActive() { return St().record_active.load(std::memory_order_relaxed); }
 bool IsReplayActive() { return St().replay_active.load(std::memory_order_relaxed); }
 bool IsStateLogActive() { return St().state_log_active.load(std::memory_order_relaxed); }
-bool ShouldBypassMkb() { return IsReplayActive() || input::AutotestActive(); }
+bool ShouldBypassMkb() { return IsRecordActive() || IsReplayActive() || input::AutotestActive(); }
 ReplayMode GetReplayMode() { return St().replay_mode; }
 
 bool OnPadPoll(int port, input::Pad& pad) {

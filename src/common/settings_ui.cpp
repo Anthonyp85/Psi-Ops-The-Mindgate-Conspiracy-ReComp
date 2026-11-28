@@ -75,6 +75,7 @@ struct OverlayState {
 std::atomic<bool> g_show_hud{false};
 std::atomic<bool> g_suppress_warmup_toast{false};
 std::atomic<bool> g_deferred_guest_save{false};
+std::atomic<uint64_t> g_last_frame_poll_us{0};
 // 0 = waiting for boot AOT completion, 1..UINT64_MAX-1 = steady_clock start ms, UINT64_MAX = finished/suppressed.
 std::atomic<uint64_t> g_warmup_toast_start_ms{0};
 
@@ -555,10 +556,19 @@ void DrawLiveHud(double fps) {
     ImGui::PopStyleVar(2);
 }
 
-}  // namespace
+// Runs once-per-frame hotkey polling and pending guest->host save latching, debounced so repeated
+// HasVisibleUi() queries within the same present frame remain side-effect-free.
+void PollOverlayFrameSideEffects(OverlayState& st) {
+    const auto now_us_raw =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    const uint64_t now_us = (now_us_raw > 0) ? uint64_t(now_us_raw) : 1ull;
+    const uint64_t prev_us = g_last_frame_poll_us.load(std::memory_order_relaxed);
+    if (prev_us != 0 && now_us >= prev_us && (now_us - prev_us) < 250ull) {
+        return;
+    }
+    g_last_frame_poll_us.store(now_us, std::memory_order_relaxed);
 
-bool HasVisibleUi() {
-    OverlayState& st = St();
     if (st.initialized) {
         PollF2QuickCheatsHotkey(st);
     }
@@ -566,9 +576,19 @@ bool HasVisibleUi() {
         psiops::cheats::ConsumePendingHostSaveRequest()) {
         g_deferred_guest_save.store(true, std::memory_order_release);
     }
+}
+
+bool IsAnyUiElementVisible() {
     return mkb::IsOverlayOpen() || g_show_hud.load(std::memory_order_relaxed) ||
            g_deferred_guest_save.load(std::memory_order_acquire) || ShouldShowActiveCheatsHud(nullptr) ||
            ShouldShowShaderWarmupToast(nullptr, nullptr) || ShouldShowUpdateAvailableToast(nullptr, nullptr);
+}
+
+}  // namespace
+
+bool HasVisibleUi() {
+    PollOverlayFrameSideEffects(St());
+    return IsAnyUiElementVisible();
 }
 
 void Init() {
@@ -608,6 +628,7 @@ void OnPadPoll(int port, const input::Pad& pad) {
 void Draw(double fps) {
     OverlayState& st = St();
     if (!st.initialized) Init();
+    g_last_frame_poll_us.store(0, std::memory_order_relaxed);
 
     if (g_deferred_guest_save.exchange(false, std::memory_order_acq_rel) ||
         psiops::guest_settings::ConsumePendingHostSaveRequest() ||
