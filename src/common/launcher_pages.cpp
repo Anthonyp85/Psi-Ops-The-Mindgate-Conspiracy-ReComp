@@ -489,6 +489,7 @@ int AccentSwatchButtons(const ImU32* colors, const char* const* names, int count
         ImGui::PushID(i);
         const ImVec2 a = ImGui::GetCursorScreenPos();
         if (ImGui::InvisibleButton("##sw", ImVec2(cell, cell))) picked = i;
+        uk::NoteRowItem();
         const bool hov = ImGui::IsItemHovered();
         const bool foc = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
         if (hov || foc) hot = i;

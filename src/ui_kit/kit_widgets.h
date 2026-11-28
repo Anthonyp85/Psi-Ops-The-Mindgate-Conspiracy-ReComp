@@ -99,6 +99,9 @@ void StatusRow(const SettingMeta& meta, const char* badge_text, Severity severit
 // right-aligned like a single control. Supported: Badge, Chip, StatusText, KeyCap, Button, IconButton, Toggle.
 void BeginRowControls();
 void EndRowControls();
+// Call right after a custom item (one the kit did not draw) inside a setting row, so the row's focus wash
+// follows it. A row tracks kit controls and its last item by itself; earlier custom items need this call.
+void NoteRowItem();
 
 // Row geometry. RowControlWidth: width of the control column the current (inside a row) or next setting row
 // uses. CardInnerWidth: content width inside the current card after its padding, or the available width when

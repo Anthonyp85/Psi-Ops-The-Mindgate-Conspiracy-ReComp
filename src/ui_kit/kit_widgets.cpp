@@ -1437,6 +1437,8 @@ void BeginRowControls() {
 
 void EndRowControls() { g_rowctl.active = false; }
 
+void NoteRowItem() { MarkRowFocus(VisibleFocus(ImGui::IsItemFocused()) || ImGui::IsItemActive()); }
+
 void ValueRow(const SettingMeta& meta, const char* value, Icon icon, const char* tooltip) {
     const Theme& t = T();
     if (!value) value = "";
