@@ -317,29 +317,9 @@ bool RunLauncher(void* hinstance) {
         in.modal_blocking = st.browser.IsOpen() || mkb::IsRebinding();
         const uk::ShellResult r = uk::DrawShell(cfg, pages.data(), int(pages.size()), shell, shell_cb, in);
 
-        // In-app disc image browser: a modal on top of the shell, on an opaque surface over a dimming scrim (the
-        // kit's window colour is translucent glass, which would let the page show through).
-        const bool browser_open = st.browser.IsOpen();
-        if (browser_open) {
-            ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
-            ImGui::SetNextWindowSize(io.DisplaySize);
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, theme.overlay_scrim);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-            ImGui::Begin("##launcher_browser_scrim", nullptr,
-                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
-                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-                             ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoMove);
-            ImGui::End();
-            ImGui::PopStyleVar(2);
-            ImGui::PopStyleColor();
-            const float glass_a = float((theme.glass_strong >> IM_COL32_A_SHIFT) & 0xFFu) / 255.0f;
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, uk::Mix(theme.surface_base | IM_COL32_A_MASK,
-                                                             theme.glass_strong | IM_COL32_A_MASK, glass_a));
-        }
+        // In-app disc image browser: a modal on top of the shell. It draws its own scrim and panel.
         fs::path picked_iso;
         const bool picked = st.browser.Draw(picked_iso);
-        if (browser_open) ImGui::PopStyleColor();
         if (picked) {
             app::Get().iso_path = app::PathToUtf8(picked_iso);
             st.settings_modified = true;
