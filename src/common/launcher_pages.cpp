@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <functional>
 #include <initializer_list>
@@ -70,11 +72,13 @@ std::string Printf(const char* fmt, ...) {
 
 bool HasMockUpdateEnv() {
 #ifdef _WIN32
+    const wchar_t* allow = _wgetenv(L"PSIOPS_ALLOW_UPDATE_MOCK");
     const wchar_t* v = _wgetenv(L"PSIOPS_UPDATE_MOCK_JSON");
-    return v && *v;
+    return allow && std::wcscmp(allow, L"1") == 0 && v && *v;
 #else
+    const char* allow = std::getenv("PSIOPS_ALLOW_UPDATE_MOCK");
     const char* v = std::getenv("PSIOPS_UPDATE_MOCK_JSON");
-    return v && *v;
+    return allow && std::strcmp(allow, "1") == 0 && v && *v;
 #endif
 }
 
@@ -708,7 +712,7 @@ void DrawControlsPage(LauncherState& st) {
 }
 
 void ApplyStagedUpdate(LauncherState& st, std::string& status_out) {
-    if (st.settings_modified || st.has_valid_game) SaveSettings(st);
+    if (st.settings_modified || st.window_placement_changed) SaveSettings(st);
     if (psiops::ApplyStagedUpdateAndRelaunch()) {
         st.request_play = false;
         st.request_exit = true;
@@ -1065,6 +1069,7 @@ void BeginFrame(LauncherState& st) {
 void SaveSettings(LauncherState& st) {
     if (st.writes_allowed) app::Save();
     st.settings_modified = false;
+    st.window_placement_changed = false;
 }
 
 }  // namespace launcher_pages

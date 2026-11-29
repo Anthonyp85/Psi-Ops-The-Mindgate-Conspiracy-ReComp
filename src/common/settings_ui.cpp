@@ -362,11 +362,19 @@ void DrawShaderWarmupToast(const gpu::CacheStats& cs, float alpha) {
 
 bool HasMockUpdateEnv() {
 #ifdef _WIN32
+    const wchar_t* allow = _wgetenv(L"PSIOPS_ALLOW_UPDATE_MOCK");
+    if (!allow || std::wcscmp(allow, L"1") != 0) return false;
     const wchar_t* v = _wgetenv(L"PSIOPS_UPDATE_MOCK_JSON");
-    return v && *v;
+    if (!v) return false;
+    while (*v && std::iswspace(*v)) ++v;
+    return *v != L'\0';
 #else
+    const char* allow = std::getenv("PSIOPS_ALLOW_UPDATE_MOCK");
+    if (!allow || std::strcmp(allow, "1") != 0) return false;
     const char* v = std::getenv("PSIOPS_UPDATE_MOCK_JSON");
-    return v && *v;
+    if (!v) return false;
+    while (*v && std::isspace(static_cast<unsigned char>(*v))) ++v;
+    return *v != '\0';
 #endif
 }
 
@@ -754,7 +762,7 @@ bool DrawOverlayHeader(int active_tab) {
     const float avail = ImGui::GetContentRegionAvail().x;
     const float h = Dp(t.titlebar_height);
 
-    // Close button: pointer only (F1, Esc, BACK+L3 and Resume close it too), so gamepad focus never starts on it.
+    // Close button: pointer only (F1, F2 on Cheats, BACK+L3 and Resume close it too), so gamepad focus never starts on it.
     const float side = Dp(t.control_height);
     const float close_x = o.x + avail - side;
     ImGui::SetCursorScreenPos(ImVec2(close_x, o.y + std::round((h - side) * 0.5f)));
@@ -783,7 +791,7 @@ bool DrawOverlayHeader(int active_tab) {
     const float bw = std::ceil(TextSizeA(fs, brand).x);
     uk::draw::TextEllipsis(dl, fs, fs->FontSize, ImVec2(x, ty), t.text_primary, brand, std::max(1.0f, max_x - x));
     x += bw + Dp(8);
-    const char* dash = "\xE2\x80\x94";
+    const char* dash = fb->FindGlyphNoFallback(ImWchar(0x2014)) ? "\xE2\x80\x94" : "-";
     const char* page = kTabs[std::clamp(active_tab, 0, kSettingsTabCount - 1)].label;
     const float dw = std::ceil(TextSizeA(fb, dash).x);
     const float pw = std::ceil(TextSizeA(fb, page).x);
@@ -889,8 +897,10 @@ void PollOverlayFrameSideEffects(OverlayState& st) {
     if (st.initialized) {
         PollF2QuickCheatsHotkey(st);
     }
-    if (psiops::guest_settings::ConsumePendingHostSaveRequest() ||
-        psiops::cheats::ConsumePendingHostSaveRequest()) {
+    const bool guest_save = psiops::guest_settings::ConsumePendingHostSaveRequest();
+    const bool cheats_save = psiops::cheats::ConsumePendingHostSaveRequest();
+    const bool mkb_save = mkb::ConsumePendingHostSaveRequest();
+    if (guest_save || cheats_save || mkb_save) {
         g_deferred_guest_save.store(true, std::memory_order_release);
     }
 }
@@ -983,14 +993,14 @@ void Draw(double fps) {
     if (!st.initialized) Init();
     g_last_frame_poll_us.store(0, std::memory_order_relaxed);
 
-    if (g_deferred_guest_save.exchange(false, std::memory_order_acq_rel) ||
-        psiops::guest_settings::ConsumePendingHostSaveRequest() ||
-        psiops::cheats::ConsumePendingHostSaveRequest()) {
-        if (!app::IsReplayOrAutotestActive() && !input::AutotestActive() && !mkb::IsAutotestActive() &&
-            !input_rec::IsReplayActive() && !input_rec::IsRecordActive()) {
-            app::Save();
-        }
-    }
+    const bool deferred_save = g_deferred_guest_save.exchange(false, std::memory_order_acq_rel);
+    const bool guest_save = psiops::guest_settings::ConsumePendingHostSaveRequest();
+    const bool cheats_save = psiops::cheats::ConsumePendingHostSaveRequest();
+    const bool mkb_save = mkb::ConsumePendingHostSaveRequest();
+    const bool pending_host_save =
+        (deferred_save || guest_save || cheats_save || mkb_save) && !app::IsReplayOrAutotestActive() &&
+        !input::AutotestActive() && !mkb::IsAutotestActive() && !input_rec::IsReplayActive() &&
+        !input_rec::IsRecordActive();
 
     BeginKitFrame();
     const uk::Theme& t = uk::T();
@@ -1014,8 +1024,11 @@ void Draw(double fps) {
         DrawUpdateAvailableToast(upd_toast_snap, upd_toast_alpha);
     }
     if (!open_now) {
+        if (pending_host_save) {
+            app::Save();
+        }
         if (st.was_open) {
-            // Overlay just closed (F1 / F2 / Esc / BACK+L3 / Resume): don't leave gamepad keys latched in ImGui,
+            // Overlay just closed (F1 / F2 / BACK+L3 / Resume): don't leave gamepad keys latched in ImGui,
             // and drop any half-finished click-to-rebind capture.
             st.was_open = false;
             ui_common::ReleaseGamepadNavKeys(ImGui::GetIO());
@@ -1043,7 +1056,7 @@ void Draw(double fps) {
     ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_FirstUseEver);
 
     bool keep_open = true;
-    bool dirty = false;
+    bool dirty = pending_host_save;
     bool needs_display_apply = false;
     psiops::UpdateStatusSnapshot upd_snap = psiops::GetUpdateSnapshot();
     PollInGameUpdateTransitions(st, upd_snap);
@@ -1152,6 +1165,9 @@ void Draw(double fps) {
         app::ApplyDisplay();
     }
     if (!keep_open) {
+        st.was_open = false;
+        ui_common::ReleaseGamepadNavKeys(ImGui::GetIO());
+        mkb::CancelRebind();
         mkb::SetOverlayOpen(false);
     }
 }

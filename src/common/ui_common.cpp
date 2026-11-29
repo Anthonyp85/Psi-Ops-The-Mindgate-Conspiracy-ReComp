@@ -145,17 +145,15 @@ GamepadNavEvents PollGamepadNavToImGui(ImGuiIO& io) {
 
     // Standard XInput / SDL gamepad bitmask from core/input.h:
     // 0x0001 UP, 0x0002 DOWN, 0x0004 LEFT, 0x0008 RIGHT, 0x0010 START, 0x0020 BACK,
-    // 0x0100 LB, 0x0200 RB, 0x1000 A, 0x2000 B, 0x4000 X, 0x8000 Y
+    // 0x0100 LB, 0x0200 RB, 0x1000 A, 0x2000 B, 0x4000 X, 0x8000 Y.
+    // X, Y, LB and RB are intentionally withheld from Dear ImGui (matching ui_kit/kit_pad.cpp): holding X in
+    // Dear ImGui opens its internal ##Windowing switcher/move/resize popup, and LB/RB switch overlay tabs.
     io.AddKeyEvent(ImGuiKey_GamepadDpadUp, (now & 0x0001u) != 0);
     io.AddKeyEvent(ImGuiKey_GamepadDpadDown, (now & 0x0002u) != 0);
     io.AddKeyEvent(ImGuiKey_GamepadDpadLeft, (now & 0x0004u) != 0);
     io.AddKeyEvent(ImGuiKey_GamepadDpadRight, (now & 0x0008u) != 0);
     io.AddKeyEvent(ImGuiKey_GamepadFaceDown, (now & 0x1000u) != 0);   // A
     io.AddKeyEvent(ImGuiKey_GamepadFaceRight, (now & 0x2000u) != 0);  // B
-    io.AddKeyEvent(ImGuiKey_GamepadFaceLeft, (now & 0x4000u) != 0);   // X
-    io.AddKeyEvent(ImGuiKey_GamepadFaceUp, (now & 0x8000u) != 0);     // Y
-    io.AddKeyEvent(ImGuiKey_GamepadL1, (now & 0x0100u) != 0);
-    io.AddKeyEvent(ImGuiKey_GamepadR1, (now & 0x0200u) != 0);
 
     GamepadNavEvents ev{};
     ev.tab_prev = (pressed & 0x0100u) != 0;

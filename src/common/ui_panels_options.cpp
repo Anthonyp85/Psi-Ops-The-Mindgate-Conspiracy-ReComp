@@ -5,6 +5,7 @@
 
 #include "common/ui_common.h"
 #include "../game/guest_settings.h"
+#include "common/mkb_input.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -70,6 +71,8 @@ const char* const kCameraLabels[3] = {"A", "B", "C"};
 void DrawInGameControlsOptionsPanel(bool& dirty) {
     psiops::guest_settings::GuestUserSettings gs = psiops::guest_settings::GetSettings();
     bool gs_changed = false;
+    const bool rebind_dis = mkb::IsRebinding();
+    ImGui::BeginDisabled(rebind_dis);
 
     // Everything here lives in the guest profile and settings.toml [game_options].
     uk::SectionHeader("In-game controller", "Synced with the game's options");
@@ -140,8 +143,9 @@ void DrawInGameControlsOptionsPanel(bool& dirty) {
         uk::EndSettingRow();
         uk::EndCard();
     }
+    ImGui::EndDisabled();
 
-    if (gs_changed) {
+    if (gs_changed && !rebind_dis) {
         psiops::guest_settings::ApplyUiSettings(gs);
         dirty = true;
     }

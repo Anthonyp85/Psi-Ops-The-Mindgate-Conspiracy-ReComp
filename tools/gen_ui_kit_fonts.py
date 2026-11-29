@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Generate src/ui_kit/kit_font_data.cpp: the launcher kit's embedded UI text face and icon subset.
 
-Developer-time tool; neither the build nor CI runs it. Inputs are upstream font files kept in the
-git-ignored .local/fonts/ folder (they are never committed):
+Developer-time font generator; CI runs `--scan-binary` on built executables. Inputs are upstream font
+files kept in the git-ignored .local/fonts/ folder (they are never committed):
 
   Inter-Variable.ttf       Inter variable font (axes opsz, wght), SIL Open Font License 1.1
   Inter-OFL.txt            its licence text
@@ -605,9 +605,11 @@ def main(argv: list[str] | None = None) -> int:
             path = args.scan_binary
             if not path.is_file():
                 raise GenError(f"--scan-binary: not a file: {path}")
-            hits = audit._scan_binary_and_text_pii(MEMBER_NAME, path.read_bytes())
+            data = path.read_bytes()
+            hits = [h.replace(MEMBER_NAME, path.name, 1) for h in audit._scan_binary_and_text_pii(MEMBER_NAME, data)]
+            hits.extend(f"{path.name}: binary host-path leak ({leak})" for leak in audit.scan_binary_paths(data))
             for h in hits:
-                print(h.replace(MEMBER_NAME, path.name, 1))
+                print(h)
             print(f"scan-binary: {path.name}: {'CLEAN' if not hits else f'{len(hits)} hit(s)'}")
             return 1 if hits else 0
 

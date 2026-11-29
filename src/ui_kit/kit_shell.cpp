@@ -574,7 +574,7 @@ void DrawCentreTitle(ImDrawList* dl, const ImVec4& bar, float left_limit, float 
     const Theme& t = T();
     ImFont* fs = FontStrong();
     ImFont* fb = FontBody();
-    const char* sep = "\xE2\x80\x94";  // em dash (in the embedded range)
+    const char* sep = (fb && fb->FindGlyphNoFallback(ImWchar(0x2014))) ? "\xE2\x80\x94" : "-";
     const char* page = page_title ? page_title : "";
     const char* candidates[3] = {brand ? brand->title : nullptr, brand ? brand->short_title : nullptr, nullptr};
     const float gap = Dp(kTitleGapDp);
@@ -905,12 +905,12 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
             x -= w;
             ImVec4 r{};
             bool hovered = false;
-            const bool clickable = ready || config.allow_play_when_blocked;
-            if (Chip("##ui_kit_play", ImVec2(x, cy), w, ch, label, Icon::Play, false, look, true, &r, &hovered) &&
+            const bool clickable = (ready || config.allow_play_when_blocked) && !blocked;
+            if (Chip("##ui_kit_play", ImVec2(x, cy), w, ch, label, Icon::Play, false, look, !blocked, &r, &hovered) &&
                 clickable) {
                 res.play = true;
             }
-            if (!ready && hovered && cb.play_blocked_reason) {
+            if (!blocked && !ready && hovered && cb.play_blocked_reason) {
                 if (const char* why = cb.play_blocked_reason(); why && *why) ImGui::SetTooltip("%s", why);
             }
             no_drag.push_back(r);
@@ -937,7 +937,8 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
             x -= w;
             ImGui::PushID(i);
             ImVec4 r{};
-            if (Chip("##ui_kit_chip", ImVec2(x, cy), w, ch, c.label.c_str(), c.icon, c.busy, look, c.enabled, &r) &&
+            const bool chip_enabled = c.enabled && !blocked;
+            if (Chip("##ui_kit_chip", ImVec2(x, cy), w, ch, c.label.c_str(), c.icon, c.busy, look, chip_enabled, &r) &&
                 c.on_click) {
                 c.on_click();
             }
@@ -1042,13 +1043,15 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
                 else ImGui::PushID(b.id.c_str());
                 InfoBarAction acts[3];
                 const int na = int(std::min<size_t>(3, b.actions.size()));
-                for (int k = 0; k < na; ++k) acts[k] = InfoBarAction{b.actions[size_t(k)].label.c_str(), b.actions[size_t(k)].primary};
+                for (int k = 0; k < na; ++k) {
+                    acts[k] = InfoBarAction{b.actions[size_t(k)].label.c_str(), b.actions[size_t(k)].primary, blocked};
+                }
                 bool dismissed = false;
                 const int action = InfoBar("##ui_kit_banner", b.severity, b.title.c_str(), b.message.c_str(), acts, na,
-                                           b.dismissible ? &dismissed : nullptr,
+                                           (b.dismissible && !blocked) ? &dismissed : nullptr,
                                            b.progress >= 0.0f ? std::min(b.progress, 1.0f) : b.progress);
-                if (action >= 0 && b.on_action) b.on_action(action);
-                if (dismissed && b.on_dismiss) b.on_dismiss();
+                if (!blocked && action >= 0 && b.on_action) b.on_action(action);
+                if (!blocked && dismissed && b.on_dismiss) b.on_dismiss();
                 ImGui::PopID();
             }
 
@@ -1204,10 +1207,10 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
             const float w = ChipWidth(look, label, ChipHasIcon(Icon::Exit, false));
             rx -= w;
             ImVec4 r{};
-            const bool exit_no_nav = hold_status_chips || exit_after_save;
+            const bool exit_no_nav = hold_status_chips || exit_after_save || blocked;
             if (exit_no_nav) ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-            if (Chip("##ui_kit_exit", ImVec2(rx, scy), w, sch, label, Icon::Exit, false, look, true, &r)) res.exit = true;
-            chip_focused = chip_focused || ImGui::IsItemFocused();
+            if (Chip("##ui_kit_exit", ImVec2(rx, scy), w, sch, label, Icon::Exit, false, look, !blocked, &r)) res.exit = true;
+            chip_focused = chip_focused || (!blocked && ImGui::IsItemFocused());
             if (exit_no_nav) ImGui::PopItemFlag();
             rx -= Dp(kStatusGapDp);
         }
@@ -1254,14 +1257,18 @@ ShellResult DrawShell(const ShellConfig& config, const PageDesc* pages, int page
         }
         if (dirty) {
             ImVec4 r{};
-            if (hold_status_chips) ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+            const bool save_no_nav = hold_status_chips || blocked;
+            if (save_no_nav) ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
             const bool save_pressed =
-                Chip("##ui_kit_save", ImVec2(lx, scy), save_w, sch, save_label, Icon::None, false, save_look, true, &r);
-            chip_focused = chip_focused || ImGui::IsItemFocused();
-            if (hold_status_chips) ImGui::PopItemFlag();
-            if (save_pressed &&
-                cb.on_save) {
+                Chip("##ui_kit_save", ImVec2(lx, scy), save_w, sch, save_label, Icon::None, false, save_look, !blocked, &r);
+            const bool save_focused = !blocked && ImGui::IsItemFocused();
+            chip_focused = chip_focused || save_focused;
+            if (save_no_nav) ImGui::PopItemFlag();
+            if (save_pressed && cb.on_save) {
                 cb.on_save();
+                if (save_focused && !(cb.is_dirty && cb.is_dirty())) {
+                    state.status_up_unmoved = true;
+                }
             }
         }
     }

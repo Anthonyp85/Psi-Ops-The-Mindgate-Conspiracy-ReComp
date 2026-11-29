@@ -367,9 +367,18 @@ def run_benchmark_case(
                 res.metrics_fmv = asdict(m_fmv)
                 if m_ov.frames <= 0:
                     res.errors.append("perf.json reports 0 overall frames.")
+                if m_gp.frames <= 0:
+                    res.errors.append("perf.json reports 0 gameplay_active frames.")
                 if strict_post:
                     if m_ov.missing_keys:
                         res.errors.append(f"perf.json is missing zero-gated metrics: {', '.join(m_ov.missing_keys)}.")
+                    if m_ov.lock_stalls != 0:
+                        res.errors.append(f"Render-thread dynamic VB lock stalls non-zero ({m_ov.lock_stalls}).")
+                    if cache_state == "warm":
+                        if m_ov.compile_count != 0:
+                            res.errors.append(f"Warm shader compile count non-zero ({m_ov.compile_count}).")
+                        if m_ov.pso_create_count != 0:
+                            res.errors.append(f"Warm PSO creation count non-zero ({m_ov.pso_create_count}).")
                     if m_ov.audio_underruns != 0 or m_ov.audio_glitches != 0:
                         res.errors.append(f"Audio underruns/glitches non-zero (underruns={m_ov.audio_underruns}, glitches={m_ov.audio_glitches}).")
                     if m_ov.mid_frame_flushes != 0:
@@ -548,13 +557,20 @@ def run_benchmark_case(
     if m_ov.frames <= 0:
         res.errors.append("perf.json reports 0 overall frames.")
     if m_gp.frames <= 0:
-        res.warnings.append("perf.json reports 0 gameplay_active frames.")
+        res.errors.append("perf.json reports 0 gameplay_active frames.")
     if m_fmv.frames <= 0:
         res.warnings.append("perf.json reports 0 fmv frames.")
 
     if strict_post:
         if m_ov.missing_keys:
             res.errors.append(f"perf.json is missing zero-gated metrics: {', '.join(m_ov.missing_keys)}.")
+        if m_ov.lock_stalls != 0:
+            res.errors.append(f"Render-thread dynamic VB lock stalls non-zero ({m_ov.lock_stalls}).")
+        if cache_state == "warm":
+            if m_ov.compile_count != 0:
+                res.errors.append(f"Warm shader compile count non-zero ({m_ov.compile_count}).")
+            if m_ov.pso_create_count != 0:
+                res.errors.append(f"Warm PSO creation count non-zero ({m_ov.pso_create_count}).")
         if m_ov.audio_underruns != 0 or m_ov.audio_glitches != 0:
             res.errors.append(f"Audio underruns/glitches non-zero (underruns={m_ov.audio_underruns}, glitches={m_ov.audio_glitches}).")
         if m_ov.mid_frame_flushes != 0:
@@ -580,9 +596,13 @@ def verify_60_vs_30_fidelity(run60: BenchmarkRunResult, run30: BenchmarkRunResul
         report["errors"].append(f"30 FPS speed ratio out of [0.97, 1.03]: {r30:.4f}")
 
     # Compare world position at the highest common sim_elapsed_s in --state-log
-    p60 = Path(run60.state_log_path)
-    p30 = Path(run30.state_log_path)
-    if p60.is_file() and p30.is_file():
+    p60 = Path(run60.state_log_path) if run60.state_log_path else Path()
+    p30 = Path(run30.state_log_path) if run30.state_log_path else Path()
+    if not p60.is_file() or not p30.is_file():
+        report["errors"].append(
+            f"Missing state_log.jsonl for 60 vs 30 FPS fidelity check (60={p60.is_file()}, 30={p30.is_file()})."
+        )
+    else:
         def load_first_gp_segment(path: Path) -> list[dict[str, Any]]:
             out = []
             last_sim = -1.0
@@ -601,7 +621,11 @@ def verify_60_vs_30_fidelity(run60: BenchmarkRunResult, run30: BenchmarkRunResul
             return out
 
         g60, g30 = load_first_gp_segment(p60), load_first_gp_segment(p30)
-        if g60 and g30:
+        if not g60 or not g30:
+            report["errors"].append(
+                f"state_log.jsonl has 0 gameplay_active player records (60={len(g60)}, 30={len(g30)})."
+            )
+        else:
             target_sim = min(float(g60[-1].get("sim_elapsed_s", 0.0)), float(g30[-1].get("sim_elapsed_s", 0.0)))
             dists: list[float] = []
             yaw_diffs: list[float] = []
@@ -876,6 +900,63 @@ def _self_test_m4_logic(repo_root: Path) -> None:
     )
     assert "| Avg FPS |" in md
     assert parse_list_gpus_output("[0] NVIDIA GeForce RTX 3090 (VID=0x10DE DID=0x2204 UMA=false)\n[1] AMD Radeon(TM) Graphics (VID=0x1002 DID=0x13C0 UMA=true)")
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        missing_60 = BenchmarkRunResult(
+            name="60", platform="win64", cache_state="warm", fps_cap=60,
+            metrics_gameplay={"g_elapsed_to_wall_ratio": 1.0}, state_log_path=str(td_path / "missing60.jsonl"),
+        )
+        missing_30 = BenchmarkRunResult(
+            name="30", platform="win64", cache_state="warm", fps_cap=30,
+            metrics_gameplay={"g_elapsed_to_wall_ratio": 1.0}, state_log_path=str(td_path / "missing30.jsonl"),
+        )
+        rep_missing = verify_60_vs_30_fidelity(missing_60, missing_30)
+        assert not rep_missing["passed"] and any("Missing state_log.jsonl" in e for e in rep_missing["errors"]), rep_missing
+
+        s60_path = td_path / "s60.jsonl"
+        s30_path = td_path / "s30.jsonl"
+        s60_path.write_text('{"phase":"fmv","sim_elapsed_s":1.0}\n', encoding="utf-8", newline="\n")
+        s30_path.write_text('{"phase":"fmv","sim_elapsed_s":1.0}\n', encoding="utf-8", newline="\n")
+        missing_60.state_log_path = str(s60_path)
+        missing_30.state_log_path = str(s30_path)
+        rep_empty = verify_60_vs_30_fidelity(missing_60, missing_30)
+        assert not rep_empty["passed"] and any("0 gameplay_active" in e for e in rep_empty["errors"]), rep_empty
+
+        rec_line = '{"phase":"gameplay_active","sim_elapsed_s":2.0,"player_x":1.0,"player_y":2.0,"player_z":3.0,"cam_yaw":0.5,"health":100,"psi":100,"ammo_clip":12}\n'
+        s60_path.write_text(rec_line, encoding="utf-8", newline="\n")
+        s30_path.write_text(rec_line, encoding="utf-8", newline="\n")
+        rep_ok = verify_60_vs_30_fidelity(missing_60, missing_30)
+        assert rep_ok["passed"], rep_ok
+
+        fake_exe = td_path / "fake_exe"
+        fake_exe.write_bytes(b"x")
+        os.utime(fake_exe, (1000.0, 1000.0))
+        run_dir = td_path / "resume_bad"
+        run_dir.mkdir()
+        bad_perf = json.loads(json.dumps(sample_perf))
+        bad_perf["phases"]["gameplay_active"]["frames"] = 0
+        bad_perf["stalls"]["lock_stalls"] = 3
+        bad_perf["shaders"]["compile_count"] = 1
+        bad_perf["shaders"]["pso_create_count"] = 2
+        (run_dir / "perf.json").write_text(json.dumps(bad_perf), encoding="utf-8", newline="\n")
+        (run_dir / "psiops.log").write_text("Exit (0)\n", encoding="utf-8", newline="\n")
+        (run_dir / "state_log.jsonl").write_text(rec_line, encoding="utf-8", newline="\n")
+        for f_name in ("perf.json", "psiops.log", "state_log.jsonl"):
+            os.utime(run_dir / f_name, (2000.0, 2000.0))
+        r_bad = run_benchmark_case(
+            name="warm_bad", platform="win64", cache_state="warm",
+            exe_path=fake_exe, iso_path=td_path / "none.iso", repo_root=repo_root,
+            run_dir=run_dir, workload_kind="rec", workload_path=td_path / "none.rec",
+            fps_cap=60, gpu_index=None, present_mode=None,
+            extra_cli=[], extra_env={}, timeout_s=5, wsl_distro="",
+            strict_post=True, dry_run=False, resume=True,
+        )
+        assert not r_bad.passed, r_bad
+        for needle in ("0 gameplay_active frames", "lock stalls non-zero", "Warm shader compile count", "Warm PSO creation count"):
+            assert any(needle in e for e in r_bad.errors), (needle, r_bad.errors)
 
 
 def main() -> int:

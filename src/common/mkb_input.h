@@ -202,5 +202,7 @@ const ui_kit::SettingMeta* ControlsPanelSettings(int* count);
 // Must not be called from inside DrawControlsSettingsPanel.
 bool IsRebinding();
 void CancelRebind();
+// Consumes a pending host settings.toml save request produced by an async OS window-message rebind.
+bool ConsumePendingHostSaveRequest();
 
 }  // namespace mkb

@@ -29,6 +29,7 @@
 
 #include "kit_capture.h"
 #include "kit_motion.h"
+#include "kit_widgets.h"
 
 #include <algorithm>
 #include <chrono>
@@ -555,7 +556,10 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
     }
     if (!ImGui_ImplSDL3_InitForSDLRenderer(win, ren)) {
         Logf(callbacks, "kit_host: ImGui_ImplSDL3_InitForSDLRenderer failed: %s", SDL_GetError());
+        ResetWidgets();
         ImGui::DestroyContext(ctx);
+        if (prev_ctx) ImGui::SetCurrentContext(prev_ctx);
+        motion::Reset();
         SDL_DestroyRenderer(ren);
         SDL_DestroyWindow(win);
         DrainWindowEvents();
@@ -871,6 +875,7 @@ RunResult Run(const Config& config, const Callbacks& callbacks, void* native_ins
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     blit.scratch.clear();  // ImGui-allocated (it may hold a former draw-list command buffer)
+    ResetWidgets();        // release ImGui-allocated splitter buffers and clear draw-list pointers before DestroyContext
     ImGui::DestroyContext(ctx);
     if (prev_ctx) ImGui::SetCurrentContext(prev_ctx);
     motion::Reset();  // tween state is keyed by ImGuiIDs of the context just destroyed

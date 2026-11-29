@@ -50,24 +50,25 @@ jobs:
           echo "Detected max GLIBC symbol version: ${MAX_GLIBC}"
           python3 -c '
           import sys
-          v = sys.argv[1].replace("GLIBC_", "")
-          if v:
-              parts = tuple(int(x) for x in v.split("."))
-              assert parts <= (2, 35), f"GLIBC ceiling exceeded: {parts}"
+          v = sys.argv[1].replace("GLIBC_", "").strip()
+          if not v:
+              sys.exit("ERROR: Failed to extract GLIBC symbol versions from PsiOps ELF")
+          parts = tuple(int(x) for x in v.split("."))
+          assert parts <= (2, 35), f"GLIBC ceiling exceeded: {parts}"
           ' "${MAX_GLIBC}"
 
-      - name: Headless lavapipe Steam Deck 1280x800 launcher smoke capture
+      - name: Scan binary font/path hygiene & run headless lavapipe 6-tab launcher UX smoke
         run: |
+          python3 tools/gen_ui_kit_fonts.py --scan-binary out/build/headers-only-linux/PsiOps
           mkdir -p .local/ci_smoke
-          LIBGL_ALWAYS_SOFTWARE=1 SDL_AUDIODRIVER=dummy SteamDeck=1 xvfb-run -a -s "-screen 0 1280x800x24" \
-            ./out/build/headers-only-linux/PsiOps --launcher --launcher-tab 0 \
-            --capture-launcher-bmp "$PWD/.local/ci_smoke/launcher_linux.bmp"
-          test -s .local/ci_smoke/launcher_linux.bmp
+          LIBGL_ALWAYS_SOFTWARE=1 SDL_AUDIODRIVER=dummy xvfb-run -a -s "-screen 0 1280x800x24" \
+            python3 tools/test_m5_ux.py --platform linux --only-launcher-tabs \
+            --linux-exe out/build/headers-only-linux/PsiOps --out-dir .local/ci_smoke
 
       - name: Package redistributable Linux tarball & verify via audit_release.py
         run: |
           ./release_linux.sh --skip-build
-          python3 tools/audit_release.py --ci --platform linux --build-dir out/build/headers-only-linux
+          python3 tools/audit_release.py --ci --require-archives --platform linux --build-dir out/build/headers-only-linux
 
   windows-x64:
     name: Windows x64 (D3D12 / XAudio2 / Clang)
@@ -101,10 +102,11 @@ jobs:
           cmake --preset release -B out/build/headers-only-win -DPSIOPS_ALLOW_NO_XBE=ON
           cmake --build out/build/headers-only-win
 
-      - name: Package Win64 launcher archive & verify via audit_release.py
+      - name: Scan binary font/path hygiene, package Win64 archives & verify via audit_release.py
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
           set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+          python tools/gen_ui_kit_fonts.py --scan-binary out/build/headers-only-win/PsiOps.exe || exit /b 1
           call release.bat --skip-build || exit /b 1
           python tools/audit_release.py --ci --require-archives --platform win64 --build-dir out/build/headers-only-win

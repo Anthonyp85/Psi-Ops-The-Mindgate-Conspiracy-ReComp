@@ -1678,11 +1678,11 @@ Per platform, with a fresh, non-existent settings path `S`:
 | Step | Command line and environment | Check |
 |---|---|---|
 | Page captures | for each page index i: `--launcher --launcher-tab i --capture-launcher-bmp <dir>/tab<i>_<name>.bmp --settings S` with `XBE_SHOW_LAUNCHER=1` and `XBE_SETTINGS_PATH=S`; Linux adds `SteamDeck=1`, `SDL_AUDIODRIVER=dummy` and a 1280 x 800 x 24 virtual display | exit code 0; image at least 320 x 240; Linux image exactly 1280 x 800 (warning otherwise); not black: mean luma at least 2.0 and at least 1% of sampled pixels with luma above 12 |
-| Uniqueness | SHA-256 of each page image | at least 5 distinct hashes for the six canonical pages (the current threshold); conforming launchers SHOULD produce all distinct |
+| Uniqueness | SHA-256 of each page image | all 6 canonical page hashes distinct |
 | Zero write | after all page captures | `S` does not exist |
-| Media browser | `--launcher --open-file-browser --capture-launcher-bmp <dir>/file_browser.bmp` | not black (as above) |
+| Media browser | `--launcher --open-file-browser --capture-launcher-bmp <dir>/file_browser.bmp` | not black (as above) and SHA-256 distinct from `tab0_play` |
 | Autoplay hand-off | `XBE_LAUNCHER_AUTOPLAY_MS=400` with valid media and a game autotest script that exits after a set time | log contains `launcher: opened `, `launcher: autoplay triggered `, `launch_game=true`, a game boot marker, and the game's clean-exit marker after the required number of frames |
-| Motion review (optional) | `--capture-launcher-sequence <dir> --capture-launcher-frames 60 --launcher-nav-script "R1@10,DOWN@20,DOWN@26,A@40+6"` | as M1; hover and focus feedback settles within 4 frames |
+| Motion review (optional) | `--launcher --capture-launcher-sequence <dir> --capture-launcher-frames 60 --launcher-nav-script "R1@10,DOWN@20,DOWN@26,A@40+6"` | as M1; hover and focus feedback settles within 4 frames |
 
 The clock is Settled automatically for BMP captures and autoplay (6.3), the pointer is ignored, and the
 capture is taken after 4 frames. The suite lives in `tools/test_m5_ux.py` (`--only-launcher-tabs` runs

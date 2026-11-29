@@ -43,6 +43,7 @@
 #include "kit_capture.h"
 #include "kit_host.h"
 #include "kit_motion.h"
+#include "kit_widgets.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -448,10 +449,10 @@ LRESULT CALLBACK Host::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     switch (msg) {
     case WM_NCCALCSIZE:
-        if (self->cfg_.custom_frame && wp == TRUE) {
+        if (self->cfg_.custom_frame) {
             // Client area = whole window; the UI draws its own title bar. A maximized (resizable) window
             // overhangs the monitor by its frame thickness, so pull the client rect back in.
-            if (IsZoomed(h)) {
+            if (wp == TRUE && IsZoomed(h)) {
                 auto* p = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
                 const UINT dpi = GetDpiForWindow(h);
                 const int fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
@@ -550,16 +551,10 @@ bool Host::CreateWindowAndFrame() {
     const UINT dpi = PrimaryMonitorDpi();
     scale_ = AutoScale(dpi);
 
-    DWORD style = 0;
-    if (cfg_.custom_frame) {
-        // WS_CAPTION keeps DWM's shadow, Aero snap, Alt+Space and the taskbar menu; WM_NCCALCSIZE removes
-        // the visible frame.
-        style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        if (cfg_.resizable) style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
-    } else {
-        style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        if (cfg_.resizable) style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
-    }
+    // WS_OVERLAPPED | WS_CAPTION keeps DWM's shadow, Aero snap, rcWork maximize bounds, Alt+Space and the
+    // taskbar menu; WM_NCCALCSIZE removes the visible frame when custom_frame is enabled.
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    if (cfg_.resizable) style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
 
     RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
     MONITORINFO mi{sizeof(mi)};
@@ -728,6 +723,7 @@ bool Host::CreateDevice() {
 // Reads back the finished back buffer (in the PRESENT state, before it is presented) and writes it as a BMP.
 // GPU is idle on entry.
 bool Host::CaptureBackbuffer(ID3D12Resource* src, const fs::path& bmp_path) {
+    if (device_lost_ || !src || !dev_ || !swap_ || !queue_) return false;
     D3D12_RESOURCE_DESC rd = src->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     UINT rows = 0;
@@ -786,15 +782,32 @@ bool Host::CaptureBackbuffer(ID3D12Resource* src, const fs::path& bmp_path) {
 
 // Resizes the swapchain to w x h and recreates the backbuffer RTVs. GPU must be idle.
 void Host::ResizeSwapchain(uint32_t w, uint32_t h) {
+    if (device_lost_ || !swap_ || !dev_ || !rtv_heap_) return;
     for (auto& b : bb_) b.Reset();
-    if (SUCCEEDED(swap_->ResizeBuffers(kBuffers, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0))) {
-        width_ = w;
-        height_ = h;
-    } else {
-        Log("kit host: swapchain ResizeBuffers(%ux%u) failed; keeping %ux%u", w, h, width_, height_);
+    auto fail_device = [&](const char* step, HRESULT hr) {
+        Log("kit host: swapchain %s(%ux%u) failed (0x%08lX, reason 0x%08lX); closing the window",
+            step, w, h, (unsigned long)hr, (unsigned long)dev_->GetDeviceRemovedReason());
+        device_lost_ = true;
+        quit_ = true;
+        if (in_size_move_ && hwnd_) {
+            KillTimer(hwnd_, kSizeMoveTimerId);
+            SendMessageW(hwnd_, WM_CANCELMODE, 0, 0);
+        }
+    };
+    const HRESULT resize_hr = swap_->ResizeBuffers(kBuffers, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    if (FAILED(resize_hr)) {
+        fail_device("ResizeBuffers", resize_hr);
+        return;
     }
+    width_ = w;
+    height_ = h;
     for (uint32_t i = 0; i < kBuffers; ++i) {
-        swap_->GetBuffer(i, IID_PPV_ARGS(&bb_[i]));
+        const HRESULT buf_hr = swap_->GetBuffer(i, IID_PPV_ARGS(&bb_[i]));
+        if (FAILED(buf_hr) || !bb_[i]) {
+            for (auto& b : bb_) b.Reset();
+            fail_device("GetBuffer", buf_hr);
+            return;
+        }
         D3D12_CPU_DESCRIPTOR_HANDLE rh = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
         rh.ptr += size_t(i) * rtv_inc_;
         dev_->CreateRenderTargetView(bb_[i].Get(), nullptr, rh);
@@ -821,6 +834,7 @@ void Host::Rebuild() {
     // dragging a border stays cheap.
     if (scale_changed) ImGui_ImplDX12_InvalidateDeviceObjects();
     if (size_changed) ResizeSwapchain(cw, ch);
+    if (device_lost_) return;
     scale_ = new_scale;
     if (cb_.setup) {
         const ImVec2 size = ImVec2(float(width_), float(height_));
@@ -870,6 +884,7 @@ void Host::ReportPerf(bool final_report) {
 }
 
 void Host::RenderFrame() {
+    if (device_lost_ || !bb_[0] || !bb_[1]) return;
     in_frame_ = true;
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -1054,10 +1069,12 @@ void Host::FailInit(const char* why) {
     if (win32_backend_) ImGui_ImplWin32_Shutdown();
     dx12_backend_ = win32_backend_ = false;
     if (imgui_ctx_) {
+        ui_kit::ResetWidgets();
         ImGui::DestroyContext(imgui_ctx_);
         imgui_ctx_ = nullptr;
         ImGui::SetCurrentContext(prev_imgui_ctx_);
     }
+    ui_kit::motion::Reset();
     ShutdownD3D();
     DestroyHostWindow();
 }
@@ -1191,6 +1208,7 @@ RunResult Host::Run(bool* closed_by_os) {
     ImGui_ImplDX12_Shutdown();
     ImGui_ImplWin32_Shutdown();
     dx12_backend_ = win32_backend_ = false;
+    ui_kit::ResetWidgets();   // release ImGui-allocated splitter buffers and clear draw-list pointers before DestroyContext
     ImGui::DestroyContext(imgui_ctx_);
     imgui_ctx_ = nullptr;
     ImGui::SetCurrentContext(prev_imgui_ctx_);

@@ -2222,4 +2222,19 @@ void TableRowSeparator() {
     ImGui::Dummy(ImVec2(std::min(w, AvailW()), hl));
 }
 
+void ResetWidgets() {
+    g_cards.clear();
+    g_combo_splitter.ClearFreeMemory();
+    for (auto& s : g_splitters) {
+        if (s) s->ClearFreeMemory();
+    }
+    g_splitters.clear();
+    g_row = RowCtx{};
+    g_rowctl = RowCtlCtx{};
+    g_adv.clear();
+    g_last_row_dl = nullptr;
+    g_last_row_end = -FLT_MAX;
+    g_last_row_gap = 0.0f;
+}
+
 }  // namespace ui_kit

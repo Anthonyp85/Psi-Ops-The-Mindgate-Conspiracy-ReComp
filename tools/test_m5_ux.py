@@ -271,6 +271,9 @@ def _capture_launcher_tabs_and_browser(
     tab_dims: dict[str, list[int]] = {}
     for tab_idx, tab_name in LAUNCHER_TABS:
         bmp_path = cap_dir / f"{tab_name}.bmp"
+        for stale in (bmp_path, cap_dir / f"{tab_name}.png"):
+            if stale.exists():
+                stale.unlink()
         bmp_arg = str(bmp_path) if platform == "win64" else (m2.to_wsl_path(bmp_path) if sys.platform == "win32" else str(bmp_path))
         set_arg = str(clean_settings) if platform == "win64" else (m2.to_wsl_path(clean_settings) if sys.platform == "win32" else str(clean_settings))
         env_extra = {"XBE_SHOW_LAUNCHER": "1", "XBE_SETTINGS_PATH": set_arg}
@@ -293,8 +296,11 @@ def _capture_launcher_tabs_and_browser(
 
     res.details["tab_hashes"] = tab_hashes
     res.details["tab_dims"] = tab_dims
-    if len(set(tab_hashes.values())) < 5:
-        res.errors.append(f"Expected distinct renders across 6 launcher tabs, got only {len(set(tab_hashes.values()))} unique hashes.")
+    if len(set(tab_hashes.values())) < len(LAUNCHER_TABS):
+        res.errors.append(
+            f"Expected all {len(LAUNCHER_TABS)} launcher tabs to render distinctly, "
+            f"got only {len(set(tab_hashes.values()))} unique hashes."
+        )
 
     # Confirm 0 settings.toml created when exiting unconfigured launcher!
     if clean_settings.exists():
@@ -304,6 +310,9 @@ def _capture_launcher_tabs_and_browser(
 
     # 2. Capture In-App XISO File Browser
     fb_bmp = cap_dir / "file_browser.bmp"
+    for stale in (fb_bmp, cap_dir / "file_browser.png"):
+        if stale.exists():
+            stale.unlink()
     fb_arg = str(fb_bmp) if platform == "win64" else (m2.to_wsl_path(fb_bmp) if sys.platform == "win32" else str(fb_bmp))
     fb_env = {"XBE_SHOW_LAUNCHER": "1"}
     if platform == "linux":
@@ -326,6 +335,8 @@ def _capture_launcher_tabs_and_browser(
         res.details["file_browser"] = asdict(cp_fb)
         if not cp_fb.passed:
             res.errors.append(f"In-App File Browser PNG check failed: {cp_fb.reason}")
+        elif "tab0_play" in tab_hashes and cp_fb.sha256 == tab_hashes["tab0_play"]:
+            res.errors.append("In-App File Browser capture hash matches tab0_play (modal did not render).")
 
 
 def check_launcher_tabs_only(
@@ -376,6 +387,9 @@ def check_launcher_and_browser(
 
     # 3. Capture live F1 Overlay + HUD over 3D gameplay
     ov_bmp = cap_dir / "f1_overlay_hud.bmp"
+    for stale in (ov_bmp, cap_dir / "f1_overlay_hud.png"):
+        if stale.exists():
+            stale.unlink()
     ov_arg = str(ov_bmp) if platform == "win64" else (m2.to_wsl_path(ov_bmp) if sys.platform == "win32" else str(ov_bmp))
     iso_arg = str(iso_path) if platform == "win64" else (m2.to_wsl_path(iso_path) if sys.platform == "win32" else str(iso_path))
     ov_env = {

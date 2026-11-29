@@ -620,8 +620,12 @@ def _run_single_case(
                 f"Expected >100% SSAA render > display, got {res.render_w}x{res.render_h} -> {res.display_w}x{res.display_h}"
             )
 
-    if case.dlss_preset and res.dlss_preset_actual:
-        if case.dlss_preset.lower() != "auto" and res.dlss_preset_actual.lower() != case.dlss_preset.lower():
+    if case.dlss_preset and case.dlss_preset.lower() != "auto":
+        if case.expected_active == "dlss" and not res.dlss_preset_actual:
+            res.errors.append(
+                f"DLSS preset telemetry missing: requested={case.dlss_preset}, actual={res.dlss_preset_actual!r}"
+            )
+        elif res.dlss_preset_actual and res.dlss_preset_actual.lower() != case.dlss_preset.lower():
             res.errors.append(
                 f"DLSS preset mismatch: requested={case.dlss_preset}, actual={res.dlss_preset_actual}"
             )

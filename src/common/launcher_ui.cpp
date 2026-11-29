@@ -113,6 +113,20 @@ bool EnvIsOne(const char* name) {
 
 // Window size in dp: 1280 x 800, or the previous 1180 x 740 when 1280 x 800 does not fit the work area.
 #ifdef _WIN32
+UINT PrimaryMonitorDpi() {
+    UINT dpi = GetDpiForSystem();
+    if (HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        const auto fn =
+            reinterpret_cast<GetDpiForMonitorFn>(reinterpret_cast<void*>(GetProcAddress(shcore, "GetDpiForMonitor")));
+        UINT dx = 0, dy = 0;
+        const HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        if (fn && SUCCEEDED(fn(mon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx != 0) dpi = dx;
+        FreeLibrary(shcore);
+    }
+    return dpi;
+}
+
 void ChooseWindowSize(const launcher_cli::Options& opts, bool custom_frame, int& w_dp, int& h_dp) {
     w_dp = 1280;
     h_dp = 800;
@@ -122,7 +136,7 @@ void ChooseWindowSize(const launcher_cli::Options& opts, bool custom_frame, int&
         return;
     }
     if (!opts.capture_bmp.empty()) return;  // captures are always taken at the reference size
-    const UINT dpi = GetDpiForSystem();
+    const UINT dpi = PrimaryMonitorDpi();
     const float scale = opts.forced_scale > 0.0f ? opts.forced_scale : std::clamp(float(dpi) / 96.0f, 1.0f, 2.5f);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -449,8 +463,9 @@ bool RunLauncher(void* hinstance) {
     hc.min_height_dp = std::min(hc.height_dp, kMinWindowHDp);
     hc.start_maximized = opts.maximized;
     // The window reopens where it was when settings were last saved, and its placement is tracked for the next
-    // save. Not for captures, automated runs, an explicit --launcher-size or a fixed (borderless) window.
-    const bool track_window = hc.resizable && !capture_mode && !autoplay && opts.window_w_dp == 0;
+    // save. Not for captures, automated runs, one-run CLI size/scale/maximize overrides or a fixed window.
+    const bool track_window = hc.resizable && !capture_mode && !autoplay && opts.window_w_dp == 0 &&
+                              opts.forced_scale <= 0.0f && !opts.maximized;
     if (track_window) {
         const launcher_prefs::Prefs& wp = launcher_prefs::Get();
         if (wp.window_width > 0 && wp.window_height > 0) {
@@ -463,7 +478,9 @@ bool RunLauncher(void* hinstance) {
             hc.placement.maximized = wp.window_maximized;
         }
     }
-    uk::host::WindowPlacement opened_placement;  // as the window opened, once it has settled
+    uk::host::WindowPlacement baseline_placement;  // as the window opened (or was last saved), once settled
+    uk::host::WindowPlacement last_tracked_placement;
+    bool placement_latched = false;
     hc.capture_bmp = opts.capture_bmp;
     hc.capture_after_frames = 4;
     hc.capture_seq_dir = opts.capture_sequence_dir;
@@ -670,17 +687,26 @@ bool RunLauncher(void* hinstance) {
 #else
             constexpr double kSettleS = 1.0;
 #endif
-            if (f.elapsed_s < kSettleS || !opened_placement.valid) {
-                opened_placement = p;
-            } else if (st.window_placement_changed || !same(p, opened_placement)) {
-                launcher_prefs::Prefs& wp = launcher_prefs::Get();
-                wp.window_width = p.width_dp;
-                wp.window_height = p.height_dp;
-                wp.window_has_pos = p.has_position;
-                wp.window_x = p.x;
-                wp.window_y = p.y;
-                wp.window_maximized = p.maximized;
-                st.window_placement_changed = true;
+            if (f.elapsed_s < kSettleS || !baseline_placement.valid) {
+                baseline_placement = p;
+                last_tracked_placement = p;
+            } else {
+                if (placement_latched && !st.window_placement_changed) {
+                    baseline_placement = last_tracked_placement;
+                    placement_latched = false;
+                }
+                if (st.window_placement_changed || !same(p, baseline_placement)) {
+                    launcher_prefs::Prefs& wp = launcher_prefs::Get();
+                    wp.window_width = p.width_dp;
+                    wp.window_height = p.height_dp;
+                    wp.window_has_pos = p.has_position;
+                    wp.window_x = p.x;
+                    wp.window_y = p.y;
+                    wp.window_maximized = p.maximized;
+                    last_tracked_placement = p;
+                    st.window_placement_changed = true;
+                    placement_latched = true;
+                }
             }
         }
         // Button glyphs follow the first connected controller's family.

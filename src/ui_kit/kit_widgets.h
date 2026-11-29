@@ -193,4 +193,8 @@ void PopTableStyle();
 // takes 1 px of layout.
 void TableRowSeparator();
 
+// Clears module-static widget layout / splitter state (including ImGui-allocated channel buffers and cached
+// ImDrawList pointers). Call right before ImGui::DestroyContext when tearing down a host context.
+void ResetWidgets();
+
 }  // namespace ui_kit

@@ -41,6 +41,7 @@
 
 #include "app/app.h"
 #include "common/ui_aspect.h"
+#include "common/ui_common.h"
 #include "core/log.h"
 #include "ui_kit/kit_fonts.h"
 #include "ui_kit/kit_widgets.h"
@@ -322,7 +323,7 @@ struct MkbState {
     int rebind_slot = -1;
     uint64_t rebind_arm_frame = 0;
     int rebind_arm_ui_frame = 0;      // ImGui frame the capture was armed on (launcher has no present frames)
-    bool rebind_committed = false;    // set when the window-message path stores a binding; panel marks dirty
+    std::atomic<bool> rebind_committed{false};  // set when the window-message path stores a binding; consumed once for host save
 
     // Per-frame telemetry latched for --state-log
     int32_t frame_mouse_dx = 0;
@@ -404,6 +405,8 @@ void SyncImGuiMouseFlags(bool overlay_open, bool force = false) {
         } else {
             const bool was_enabled = (io.ConfigFlags & ImGuiConfigFlags_NoMouse) == 0;
             io.ConfigFlags |= (ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse);
+            ui_common::ReleaseGamepadNavKeys(io);
+            io.ClearInputKeys();
             if (was_enabled) {
                 io.ClearInputMouse();
             }
@@ -1417,7 +1420,7 @@ bool OnWindowMessage(void* window_handle, uint32_t msg, uintptr_t wp, intptr_t l
         if (k == KeyCode::MouseLeft && input_rec::CurrentPresentFrame() <= st.rebind_arm_frame) return false;
         if (k != KeyCode::Escape) {
             st.cfg.bindings[st.rebind_action][st.rebind_slot] = k;
-            st.rebind_committed = true;
+            st.rebind_committed.store(true, std::memory_order_release);
         }
         st.rebind_action = -1;
         st.rebind_slot = -1;
@@ -2625,6 +2628,13 @@ void CancelRebind() {
     st.rebind_action = -1;
     st.rebind_slot = -1;
 }
+bool ConsumePendingHostSaveRequest() {
+    MkbState& st = St();
+    if (!st.rebind_committed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    return st.rebind_committed.exchange(false, std::memory_order_acq_rel);
+}
 bool IsAutotestActive() { return St().autotest_active.load(std::memory_order_relaxed); }
 void SetActionMapCallback(ActionMapCallback cb) { St().action_cb.store(cb, std::memory_order_release); }
 
@@ -2728,7 +2738,15 @@ static KeyCode PollImGuiRebindInput() {
     for (const KeyMap& m : kKeys) {
         if (ImGui::IsKeyPressed(m.key, false)) return m.code;
     }
-    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) return KeyCode::MouseLeft;
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        // Ignore clicks on outer window chrome (title-bar Close/Play/Search, tab strip, status bar, scrollbars):
+        // only a click inside the active Controls content pane binds LMB.
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
+            ImGui::IsMouseHoveringRect(dl->GetClipRectMin(), dl->GetClipRectMax(), false)) {
+            return KeyCode::MouseLeft;
+        }
+    }
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) return KeyCode::MouseRight;
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) return KeyCode::MouseMiddle;
     if (ImGui::IsMouseClicked(3)) return KeyCode::Mouse4;
@@ -2847,8 +2865,7 @@ void DrawControlsSettingsPanel(bool auto_save, bool* out_dirty) {
     bool dirty = false;
 
     // A binding stored by the window-message capture path still has to be saved.
-    if (st.rebind_committed) {
-        st.rebind_committed = false;
+    if (st.rebind_committed.exchange(false, std::memory_order_acq_rel)) {
         dirty = true;
     }
     if (st.rebind_action >= 0 && ImGui::GetFrameCount() > st.rebind_arm_ui_frame) {
@@ -2862,6 +2879,9 @@ void DrawControlsSettingsPanel(bool auto_save, bool* out_dirty) {
             dirty = true;
         }
     }
+
+    const bool rebind_dis = (st.rebind_action >= 0);
+    ImGui::BeginDisabled(rebind_dis);
 
     if (uk::BeginCard("##controls_input", "Input device")) {
         int mode_idx = std::clamp(int(st.cfg.input_mode), 0, 2);
@@ -2930,20 +2950,25 @@ void DrawControlsSettingsPanel(bool auto_save, bool* out_dirty) {
         uk::EndCard();
     }
 
+    ImGui::EndDisabled();
+
     // The bindings table is free content inside the card; its width is the card's inner width, measured
     // from the indent the card applies (the kit does not expose its padding).
     const float card_x = ImGui::GetCursorScreenPos().x;
     const float card_avail = ImGui::GetContentRegionAvail().x;
     if (uk::BeginCard("##controls_bindings", "Bindings")) {
         const float pad_x = std::max(0.0f, ImGui::GetCursorScreenPos().x - card_x);
+        ImGui::BeginDisabled(rebind_dis);
         uk::BeginSettingRow(kControlsRows[kRowBindings]);
-        if (uk::Button("Reset defaults##bindings", uk::ButtonKind::Secondary, ImVec2(0, 0), uk::Icon::Refresh)) {
+        if (uk::Button("Reset defaults##bindings", uk::ButtonKind::Secondary, ImVec2(0, 0), uk::Icon::Refresh) &&
+            !rebind_dis) {
             ResetDefaultBindings(st.cfg);
             st.rebind_action = -1;
             st.rebind_slot = -1;
             dirty = true;
         }
         uk::EndSettingRow();
+        ImGui::EndDisabled();
 
         // While a capture is pending the table is modal: keyboard-nav Space/Enter or a click must bind the
         // pending slot, not re-arm/clear another button on the same frame.
