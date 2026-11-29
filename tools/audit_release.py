@@ -30,7 +30,7 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_REPO_NAME = "Psi-Ops-The-Mindgate-Conspiracy-ReComp"
-DEFAULT_VERSION = "v1.2.2"
+DEFAULT_VERSION = "v1.2.4"
 PINNED_SDK_SHA = "cc9edda3a821a4204dc28783f429b88a27ade4f9"
 ALLOWED_OWNER_NAME = "anthonyp85"
 ALLOWED_OWNER_EMAIL = "214066322+anthonyp85@users.noreply.github.com"
@@ -463,9 +463,12 @@ def _check_win64_exe_resources_and_exports(exe_path: pathlib.Path, version: str 
     errors: list[str] = []
     try:
         import pefile
-    except Exception:
-        return errors
-    pe = pefile.PE(str(exe_path), fast_load=False)
+    except Exception as exc:
+        return [f"{exe_path.name}: pefile module is required for Win64 PE resource/export verification ({exc})"]
+    try:
+        pe = pefile.PE(str(exe_path), fast_load=False)
+    except Exception as exc:
+        return [f"{exe_path.name}: PE parse failed: {exc}"]
     try:
         res_ids = (
             {e.id for e in pe.DIRECTORY_ENTRY_RESOURCE.entries}
@@ -847,8 +850,41 @@ def run_gate_2_head_hygiene() -> GateResult:
     return res
 
 
+def _check_pe_debug_hygiene_bytes(label: str, data: bytes) -> list[str]:
+    errors: list[str] = []
+    pe_ok, pe_msg = _inspect_pe64_bytes(data)
+    if not pe_ok:
+        errors.append(f"{label}: {pe_msg}")
+    try:
+        import pefile
+    except Exception as exc:
+        errors.append(f"{label}: pefile module is required when auditing PE (.exe/.dll) binaries ({exc})")
+        return errors
+    try:
+        pe = pefile.PE(data=data, fast_load=True)
+    except Exception as exc:
+        errors.append(f"{label}: PE parse failed: {exc}")
+        return errors
+    try:
+        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DEBUG"]])
+        if hasattr(pe, "DIRECTORY_ENTRY_DEBUG"):
+            for dbg in pe.DIRECTORY_ENTRY_DEBUG:
+                entry = getattr(dbg, "entry", None)
+                pdb_raw = getattr(entry, "PdbFileName", None)
+                if pdb_raw:
+                    pdb_str = pdb_raw.rstrip(b"\x00").decode("utf-8", errors="replace")
+                    if ":" in pdb_str or "\\" in pdb_str or "/" in pdb_str:
+                        errors.append(f"{label}: RSDS PDB path leaks host directory ({pdb_str!r})")
+    finally:
+        pe.close()
+    return errors
+
+
 def run_gate_2b_binary_hygiene(
-    build_dirs: list[pathlib.Path], explicit_binaries: list[pathlib.Path], require_any: bool = False
+    build_dirs: list[pathlib.Path],
+    explicit_binaries: list[pathlib.Path],
+    require_any: bool = False,
+    platform: str = "all",
 ) -> GateResult:
     res = GateResult(gate="2b", name="Built Binary Path Hygiene (zero host/user/workspace/build/PDB paths)")
     targets: list[pathlib.Path] = []
@@ -865,13 +901,29 @@ def run_gate_2b_binary_hygiene(
             add(b)
         else:
             res.errors.append(f"Requested --scan-binary file does not exist: {b}")
-    dirs = build_dirs or [REPO_ROOT / "out" / "build" / d for d in DEFAULT_BINARY_BUILD_DIRS]
+    if platform == "linux":
+        default_dir_names: tuple[str, ...] = ("linux-release", "linux-cross-release", "headers-only-linux")
+        rel_binaries: tuple[str, ...] = ("PsiOps", "libPsiOps.so", "xbe_symbols", "compiler/xbe_recomp")
+    elif platform == "win64":
+        default_dir_names = ("release", "relwithdebinfo", "headers-only-win")
+        rel_binaries = (
+            "PsiOps.exe",
+            "PsiOps.dll",
+            "xbe_symbols.exe",
+            "compiler/xbe_recomp.exe",
+            "compiler/PsiOps.lib",
+        )
+    else:
+        default_dir_names = DEFAULT_BINARY_BUILD_DIRS
+        rel_binaries = PROJECT_BUILD_DIR_BINARIES
+
+    dirs = build_dirs or [REPO_ROOT / "out" / "build" / d for d in default_dir_names]
     for d in dirs:
         if not d.is_dir():
             if build_dirs:
                 res.errors.append(f"Requested --build-dir directory does not exist: {d}")
             continue
-        for rel in PROJECT_BUILD_DIR_BINARIES:
+        for rel in rel_binaries:
             cand = d / rel
             if cand.is_file():
                 add(cand)
@@ -884,9 +936,19 @@ def run_gate_2b_binary_hygiene(
             label = t.resolve().relative_to(REPO_ROOT).as_posix()
         except ValueError:
             label = t.name
-        scanned.append({"path": label, "bytes": len(data), "clean": not leaks, "leaks": leaks[:20]})
+        is_pe = t.suffix.lower() in (".exe", ".dll") or _is_pe_or_elf(data) == "PE binary"
+        pe_errs = _check_pe_debug_hygiene_bytes(label, data) if is_pe else []
+        scanned.append(
+            {
+                "path": label,
+                "bytes": len(data),
+                "clean": (not leaks) and (not pe_errs),
+                "leaks": leaks[:20],
+            }
+        )
         if leaks:
             res.errors.append(f"{label}: binary host-path leak {leaks[:10]}")
+        res.errors.extend(pe_errs)
 
     if not targets:
         msg = "No built project binaries found to scan (pass --build-dir / --scan-binary)."
@@ -1001,6 +1063,10 @@ def _win64_path_allowed(rel: str) -> bool:
 
 def run_gate_4_win64_zip(dist_dir: pathlib.Path, repo_name: str, version: str) -> GateResult:
     res = GateResult(gate=4, name="win64-launcher.zip Allowlist, PE32+, Authenticode & Zero-Watermark")
+    try:
+        import pefile as _pefile_probe  # noqa: F401
+    except Exception as exc:
+        res.errors.append(f"Gate 4 requires python 'pefile' module for Win64 PE verification ({exc})")
     win_zip = dist_dir / f"{repo_name}-{version}-win64-launcher.zip"
     res.details["archive"] = str(win_zip)
     if not win_zip.is_file():
@@ -1323,6 +1389,10 @@ def run_gate_6_source_media() -> GateResult:
 
 def run_gate_4_ci_win64_unpacked(version: str = DEFAULT_VERSION) -> GateResult:
     res = GateResult(gate=4, name="CI Win64 Headers-Only PE, PII & Plugins Verification")
+    try:
+        import pefile as _pefile_probe  # noqa: F401
+    except Exception as exc:
+        res.errors.append(f"Gate 4 requires python 'pefile' module for Win64 PE verification ({exc})")
     exe = REPO_ROOT / "out" / "build" / "headers-only-win" / "PsiOps.exe"
     if not exe.is_file():
         res.errors.append(f"Missing CI headers-only Win64 binary: {exe}")
@@ -1426,6 +1496,7 @@ def main(argv: list[str] | None = None) -> int:
                 [d.resolve() for d in args.build_dir],
                 [b.resolve() for b in args.scan_binary],
                 require_any=args.ci or bool(args.build_dir) or bool(args.scan_binary),
+                platform=args.platform,
             )
         )
     if "3" in selected:

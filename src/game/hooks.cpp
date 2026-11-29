@@ -405,10 +405,27 @@ constexpr uint8_t kCidHud = 0x91u;
 constexpr uint32_t kVtblPlayer = 0x004FCD08u;
 
 // Guest-thread state tracking for clean true -> false cheat flag restoration.
+struct TrackedCheatWeapon {
+    uint32_t va = 0u;
+    uint32_t vtbl = 0u;
+    uint32_t wtype = 0u;
+};
+
 uint32_t g_cheat_tracked_player = 0u;
 bool g_cheat_applied_inf_psi = false;
 bool g_cheat_applied_bottomless = false;
 bool g_cheat_applied_super_psi = false;
+std::vector<TrackedCheatWeapon> g_cheat_bottomless_weapons;
+
+bool IsValidPlayerObject(const uint8_t* base, uint32_t candidate) {
+    if (!ValidGuest(candidate, 0x870u)) return false;
+    return ReadU32(base, candidate) == kVtblPlayer || ReadU32(base, candidate + 0x08u) == uint32_t(kCidPlayer);
+}
+
+bool IsValidTrackedWeapon(const uint8_t* base, const TrackedCheatWeapon& tw) {
+    if (tw.va == 0u || tw.vtbl == 0u || !ValidGuest(tw.va, 0x54u)) return false;
+    return ReadU32(base, tw.va) == tw.vtbl && ReadU32(base, tw.va + 0x10u) == tw.wtype;
+}
 
 bool GuestIsKindOf(const uint8_t* base, uint32_t actor, uint8_t target_cid) {
     if (!ValidGuest(actor + 0x08u, 4u)) return false;
@@ -546,14 +563,67 @@ void CallGameStatusBoolCheat(X86Context& ctx, uint8_t* base, uint32_t bool_id) {
     base[kGameStatusTxActiveVa] = saved_tx;
 }
 
+bool RevertAppliedBottomlessWeapons(uint8_t* base, const std::vector<uint32_t>* live_weapons = nullptr) {
+    bool reverted_any = false;
+    for (const TrackedCheatWeapon& tw : g_cheat_bottomless_weapons) {
+        if (IsValidTrackedWeapon(base, tw) && ReadU8(base, tw.va + 0x50u) != 0u) {
+            base[tw.va + 0x50u] = 0u;
+            reverted_any = true;
+        }
+    }
+    g_cheat_bottomless_weapons.clear();
+    if (live_weapons) {
+        for (uint32_t wpn : *live_weapons) {
+            if (ValidGuest(wpn, 0x54u) && ReadU8(base, wpn + 0x50u) != 0u) {
+                base[wpn + 0x50u] = 0u;
+                reverted_any = true;
+            }
+        }
+    }
+    return reverted_any;
+}
+
+void RevertAppliedPlayerCheats(uint8_t* base) {
+    const bool had_any = g_cheat_applied_inf_psi || g_cheat_applied_bottomless || g_cheat_applied_super_psi ||
+                         !g_cheat_bottomless_weapons.empty();
+    if (!had_any) return;
+
+    bool ammo_dirty = false;
+    if (g_cheat_tracked_player != 0u && IsValidPlayerObject(base, g_cheat_tracked_player)) {
+        if (g_cheat_applied_inf_psi && ReadU8(base, g_cheat_tracked_player + 0x7C6u) != 0u) {
+            base[g_cheat_tracked_player + 0x7C6u] = 0u;
+        }
+        if (g_cheat_applied_bottomless) {
+            if (ReadU8(base, g_cheat_tracked_player + 0x7C8u) != 0u) {
+                base[g_cheat_tracked_player + 0x7C8u] = 0u;
+            }
+            const uint32_t active_wpn = ResolveActivePlayerWeapon(base, g_cheat_tracked_player);
+            const std::vector<uint32_t> owned = CollectOwnedPlayerWeapons(base, g_cheat_tracked_player, active_wpn);
+            if (RevertAppliedBottomlessWeapons(base, &owned)) {
+                ammo_dirty = true;
+            }
+        }
+        if (g_cheat_applied_super_psi && ReadU8(base, g_cheat_tracked_player + 0x7C9u) != 0u) {
+            base[g_cheat_tracked_player + 0x7C9u] = 0u;
+        }
+    }
+    if (RevertAppliedBottomlessWeapons(base, nullptr)) {
+        ammo_dirty = true;
+    }
+    if (ammo_dirty) {
+        MarkHudDirty(base, false, false, true);
+    }
+    g_cheat_applied_inf_psi = false;
+    g_cheat_applied_bottomless = false;
+    g_cheat_applied_super_psi = false;
+}
+
 void TickCheatsOnGuestFrame(X86Context& ctx, uint8_t* base) {
     using namespace psiops::cheats;
 
     if (ShouldBypassGuestSettings()) {
+        RevertAppliedPlayerCheats(base);
         g_cheat_tracked_player = 0u;
-        g_cheat_applied_inf_psi = false;
-        g_cheat_applied_bottomless = false;
-        g_cheat_applied_super_psi = false;
         CheatRuntimeStatus suppressed{};
         suppressed.replay_active = true;
         PublishRuntimeStatus(suppressed);
@@ -565,10 +635,8 @@ void TickCheatsOnGuestFrame(X86Context& ctx, uint8_t* base) {
     const bool has_player = LocateLivePlayer(base, in_level, player);
 
     if (player != g_cheat_tracked_player) {
+        RevertAppliedPlayerCheats(base);
         g_cheat_tracked_player = player;
-        g_cheat_applied_inf_psi = false;
-        g_cheat_applied_bottomless = false;
-        g_cheat_applied_super_psi = false;
     }
 
     float cur_hp = has_player ? ReadF32(base, player + 0x770u) : 0.0f;
@@ -668,18 +736,30 @@ void TickCheatsOnGuestFrame(X86Context& ctx, uint8_t* base) {
         const bool want_bottomless = IsToggleEffective(CheatToggle::BottomlessClip);
         if (want_bottomless) {
             if (ReadU8(base, player + 0x7C8u) != 1u) base[player + 0x7C8u] = 1u;
+            for (const TrackedCheatWeapon& tw : g_cheat_bottomless_weapons) {
+                if (std::find(weapons.begin(), weapons.end(), tw.va) == weapons.end() && IsValidTrackedWeapon(base, tw) &&
+                    ReadU8(base, tw.va + 0x50u) != 0u) {
+                    base[tw.va + 0x50u] = 0u;
+                }
+            }
+            g_cheat_bottomless_weapons.clear();
+            g_cheat_bottomless_weapons.reserve(weapons.size());
             for (uint32_t wpn : weapons) {
+                if (!ValidGuest(wpn, 0x54u)) continue;
                 if (ReadU8(base, wpn + 0x50u) != 1u) base[wpn + 0x50u] = 1u;
+                const uint32_t vtbl = ReadU32(base, wpn);
+                const uint32_t wtype = ReadU32(base, wpn + 0x10u);
+                if (vtbl != 0u && ValidGuest(vtbl, 4u) && wtype > 0u && wtype < 64u) {
+                    g_cheat_bottomless_weapons.push_back(TrackedCheatWeapon{wpn, vtbl, wtype});
+                }
             }
             if (RefillWeaponAmmoList(base, weapons, true, false)) {
                 ammo_dirty = true;
             }
             g_cheat_applied_bottomless = true;
-        } else if (g_cheat_applied_bottomless) {
+        } else if (g_cheat_applied_bottomless || !g_cheat_bottomless_weapons.empty()) {
             base[player + 0x7C8u] = 0u;
-            for (uint32_t wpn : weapons) {
-                if (ValidGuest(wpn, 0x54u)) base[wpn + 0x50u] = 0u;
-            }
+            (void)RevertAppliedBottomlessWeapons(base, &weapons);
             ammo_dirty = true;
             g_cheat_applied_bottomless = false;
         }
@@ -698,6 +778,8 @@ void TickCheatsOnGuestFrame(X86Context& ctx, uint8_t* base) {
             base[player + 0x7C9u] = 0u;
             g_cheat_applied_super_psi = false;
         }
+    } else {
+        RevertAppliedPlayerCheats(base);
     }
 
     if (hp_dirty || psi_dirty || ammo_dirty) {
@@ -766,6 +848,9 @@ thread_local AdxmThreadLockState t_adxm_lock{};
 
 }  // namespace
 
+// ADXM_Lock @ 0x003FFBD0 (full-function replacement via config/game.toml `on_true = "ret"`).
+// ABI at entry: __cdecl, 0 stack args, caller-saved eax/ecx/edx; stack cleanup: plain `ret` (`esp += 4`, 0 arg bytes popped).
+// Returns new per-thread lock recursion depth in `eax` and mirrors it to `[0x0056C360]`.
 bool Hook_AdxLock(X86Context& ctx, uint8_t* base) {
     AdxmMutex().lock();
     ++t_adxm_lock.depth;
@@ -776,6 +861,9 @@ bool Hook_AdxLock(X86Context& ctx, uint8_t* base) {
     return true;
 }
 
+// ADXM_Unlock @ 0x003FFC20 (full-function replacement via config/game.toml `on_true = "ret"`).
+// ABI at entry: __cdecl, 0 stack args, caller-saved eax/ecx/edx; stack cleanup: plain `ret` (`esp += 4`, 0 arg bytes popped).
+// Decrements per-thread lock recursion depth, mirrors it to `[0x0056C360]`, and returns remaining depth in `eax`.
 bool Hook_AdxUnlock(X86Context& ctx, uint8_t* base) {
     if (t_adxm_lock.depth > 0u) {
         --t_adxm_lock.depth;
@@ -790,9 +878,10 @@ bool Hook_AdxUnlock(X86Context& ctx, uint8_t* base) {
     return true;
 }
 
-// Hooked at 0x003FFC9E inside adxm_goto_mwidle_border (0x003FFC70..0x003FFCC6), right after SetThreadPriority +
-// ResumeThread(hMwidle) and right before testing [0x0056C364] == 0. Yields the single pinned guest CPU core via a
-// short sleep so hMwidle (0x003FFD30) immediately runs ADXM_ExecSvr_Mwidle (0x00400A30) and clears [0x0056C364]
+// Mid-function instruction hook @ 0x003FFC9E inside adxm_goto_mwidle_border (0x003FFC70..0x003FFCD8, __cdecl, 0 args, `ret`).
+// ABI at 0x003FFC9E: `esi` = spin iteration counter (`0..0x002DC6C0`), `[esp+0]` = saved `esi`; void hook (no stack push/pop).
+// Right after SetThreadPriority + ResumeThread(hMwidle) and before testing `[0x0056C364] == 0`, yields the pinned guest
+// core via a short sleep so hMwidle (0x003FFD30) runs ADXM_ExecSvr_Mwidle (0x00400A30) and clears `[0x0056C364]`
 // instead of starving behind 3,000,000 tight spin iterations on Zen 4 / SteamOS.
 void Hook_AdxMwidleBorderWait(X86Context& ctx, uint8_t* base) {
     if (!ValidGuest(kAdxmMwidleBorderFlagVa, 4u) || ReadU32(base, kAdxmMwidleBorderFlagVa) == 0u) {
@@ -815,6 +904,9 @@ void Hook_AdxMwidleBorderWait(X86Context& ctx, uint8_t* base) {
     }
 }
 
+// Mid-function instruction hook @ 0x003FFD00 inside adxm_spin_lock_wait (0x003FFCF0..0x003FFD28, __cdecl, 0 args, `ret`).
+// ABI at 0x003FFD00: spin-wait loop testing `[0x0056C380] == 0`; void hook (no stack push/pop, preserves all guest registers).
+// Services cooperative suspend points and yields the host OS thread so lower-priority CRI ADX worker threads do not burn CPU-0.
 void Hook_AdxSpinYield(X86Context& ctx, uint8_t* base) {
     (void)ctx;
     (void)base;
@@ -1003,7 +1095,7 @@ void EnsurePlayerPortBound(uint8_t* base) {
     if (p0 == 0u) return;
     bool p0_disconnected =
         (p0 >= 4u) || (ValidGuest(0x005DED18u + p0 * 0x94u + 0x14u, 1u) && ReadU8(base, 0x005DED18u + p0 * 0x94u + 0x14u) == 0u);
-    bool mkb_owns =
+    bool mkb_owns = !input_rec::ShouldBypassMkb() &&
         (mkb::GetActiveDevice() == mkb::ActiveDevice::Mkb && mkb::GetConfig().input_mode != mkb::InputMode::Controller);
     if (p0_disconnected || mkb_owns) {
         for (uint32_t slot = 1u; slot < 4u; ++slot) {

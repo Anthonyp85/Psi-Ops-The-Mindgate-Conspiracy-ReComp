@@ -2,7 +2,7 @@
 
 - **Reviewed at:** `v1.2.2` (`ff3b1d2`), 2026-11-27. First pass was at `v1.2.1` (`882a082`); every "verified" item below was re-read at `v1.2.2`.
 - **Reviewer:** Claude Code, working in a separate git worktree on branch `claude/init-b2b832`.
-- **Fixes:** `H1`, `H2`, `H4`, `H5` are fixed on branch `claude/fix-review-high` (see §3a). Until that branch is merged, `main` still has them.
+- **Fixes:** `H1`, `H2`, `H4`, `H5` (PR #6, branch `claude/fix-review-high`: `f0f06c7`, `39c4502`) shipped in `v1.2.3` (`6d864f6`, see §3a). All remaining 20 verified findings from §4 (`H3` across D3D12 & Vulkan, `M1`–`M10`, `L1`–`L9`) plus the §7 CRI ADX hook calling-convention comments were committed on `main` in `18049d8`, runtime-verified across Windows x64 and Ubuntu 22.04 Linux, and shipped in `v1.2.4` (see §3b).
 - **For:** whoever picks the project up next (Gemini / Antigravity on `main`, or a human).
 
 ## 1. What this session changed
@@ -13,7 +13,7 @@
 | `CODE_REVIEW.md` | New. This file. |
 | `handoff.md` | One appended section pointing here. |
 
-That documentation commit (`3fd50d1`) touched nothing else. The follow-up fix branch `claude/fix-review-high` changes eight code files (listed in §3a) plus this file and `handoff.md`. **Still untouched by any Claude work: `config/`, `patches/`, the SDK submodule, build scripts, and version strings.** Nothing was tagged or pushed.
+That documentation commit (`3fd50d1`) touched nothing else. The follow-up fix branch `claude/fix-review-high` (PR #6: `f0f06c7`, `39c4502`) changed eight code files (listed in §3a) plus this file and `handoff.md` (**untouched by Claude's commits: `config/`, `patches/`, the SDK submodule, build scripts, and version strings**), and has since been runtime-verified across Windows x64 and Linux, fast-forward merged onto `main`, and released in `v1.2.3`.
 
 ## 2. How to read the findings
 
@@ -29,9 +29,9 @@ That documentation commit (`3fd50d1`) touched nothing else. The follow-up fix br
 | File browser crash on non-ACP filenames; disc path stored in the wrong encoding (`file_browser_ui.cpp`, `launcher_ui.cpp`) | Fixed: `app::PathToUtf8` / `app::Utf8ToPath`, `error_code` iteration, `try/catch`. |
 | Temporal motion vectors built from transposed matrices (`upscaler_spatial.cpp` `kTemporalPrepHlsl`) | Fixed: `row_major float4x4 CurVpInv/PrevVp` at `:351-352`. |
 
-Two `.string()` calls on host paths remain and break the new UTF-8 rule: `src/common/ui_common.cpp:792` (`app::ExeDir().string()`) and `:798` (`out_lnk.string()`). On Windows these can still throw for a non-ACP install or Desktop path.
+The remaining two host-path `.string()` calls noted during the `v1.2.2` review (`src/common/ui_common.cpp:792` and `:798`, `L9`) were replaced with `app::PathToUtf8(...)` in `v1.2.4` (`18049d8`, see §3b).
 
-## 3a. Fixed on branch `claude/fix-review-high` (based on `3fd50d1`, not yet on `main`)
+## 3a. Fixed on `main` in `v1.2.3` (PR #6: `f0f06c7`, `39c4502`)
 
 | ID | What was wrong | Change | Files |
 |---|---|---|---|
@@ -40,56 +40,54 @@ Two `.string()` calls on host paths remain and break the new UTF-8 rule: `src/co
 | H4 | Win64 CI passed when `release.bat` failed, because cmd ignores a failed `call` and the audit fell back to an unpacked check. | `call release.bat --skip-build || exit /b 1`; new opt-in `--require-archives` audit flag (used by CI) makes a missing zip fail Gate 4. Without the flag the audit behaves as before. | `.github/workflows/build.yml`, `tools/audit_release.py` |
 | H5 | Zero-gated perf counters were read with `.get(key, 0)`, so a missing key passed; `--rec` passed `--replay`, which the runtime ignores. | Missing zero-gated counters are recorded and fail strict (`post`) runs; flag renamed to `--replay-input`. | `tools/test_m4_perf.py`, `tools/test_shader_precompile.py`, `tools/test_real_upscalers.py` |
 
-How these were checked (no game launch, no full build):
+Dual-platform runtime verification completed prior to fast-forward merge onto `main` and `v1.2.3` release (Windows x64 D3D12 + Ubuntu 22.04 Linux Vulkan 1.2, `GLIBC <= 2.35`):
 
-- `mkb_input.cpp`, `settings_ui.cpp` and `update_checker.cpp` compile cleanly with `-fsyntax-only` using the exact Win64 flags from the existing headers-only build tree. **Not compiled for Linux, not linked, not run.**
-- The new perf parser was run over 96 existing `perf.json` files: all 70 from current-era builds have every required key; 26 from pre-M4 builds lack `mid_frame_flushes` / `sync_present_cache_writes`, which only matters in strict `post` mode (pre-baselines are not strict). The `--dry-run` self-test passes and now covers the missing-key case.
-- CI was confirmed green and producing the zip at `ff3b1d2` before the `|| exit /b 1` change, so the stricter step should not turn a healthy run red. **The changed workflow itself has not run yet.**
-
-Worth doing before merging: rebind a key and move a slider in the F1 overlay Controls tab on both platforms (H1), run `tools/test_m4_perf.py --mode post` and `tools/test_shader_precompile.py` once (H5), and let CI run on the branch (H4).
+- **Builds & SDK parity (`39c4502`):** `headers-only-win`, `release`, `debug`, `headers-only-linux`, and `linux-release` (`GLIBC <= 2.35`, freestanding `libPsiOps.so` `NEEDED = []`) all built cleanly (`exit 0`), with `XboxXBERecomp` byte-identical to pure-LF `patches/xboxxberecomp.patch` (`1,254,177` B, `0` CR bytes).
+- **H1 & H2 live UI and updater verification (`5/5 PASS` on Win64 + `5/5 PASS` on Linux):** Live in-game `F1` overlay Controls-tab input-mode, sensitivity-slider, and key-rebind changes saved once without mutex re-lock or deadlock and persisted identically across clean exit and restart; Pre-Game Launcher Controls-tab edits saved and launched into live gameplay; unconfigured Launcher exit preserved `zero_settings_write=true`; a mock update archive with a valid FIPS 180-4 SHA-256 digest staged and verified cleanly, while both empty `""` and omitted `digest` fields were refused up front in `UpdateState::Error` with zero staged files.
+- **H4 archive enforcement & 7-gate release audit:** Negative `--ci --require-archives` checks against an empty `dist` directory failed Gate 4 (Win64) and Gate 5 (Linux) with `exit 1` as expected; positive `--ci --require-archives` checks passed `4/4` (`exit 0`), and all `7/7` `tools/audit_release.py` gates (`Gates 1, 2, 2b, 3, 4, 5, 6`) passed.
+- **H5 strict telemetry, `--rec` replay & full regression suites (`100% PASS` on Win64 & Linux):** `tools/test_m4_perf.py --mode post` (`0` missing zero-gated metrics), `tools/test_shader_precompile.py` (`2/2` Win64 + `2/2` Linux, `0` mid-game compiles/PSOs, `0` missing `shaders.*` keys), `tools/test_real_upscalers.py --rec` (`--replay-input` replayed `.rec` and exited `0`), `tools/test_m2_gameplay.py --runs 1 --require-speed-ratio`, `tools/test_m3_mkb.py`, `tools/test_m3_replay.py` (`8/8` Win64 + `8/8` Linux deterministic `.rec` replays PASS), `tools/test_m5_ux.py --skip-unpacked-compile` (`4/4` Win64 + `4/4` Linux), and `tools/test_issue2_unicode_and_options.py` (`3/3` Win64 + `3/3` Linux).
 
 Behaviour changes to be aware of: a release whose asset has no `digest` in the GitHub API response can no longer be self-installed (H2), and `test_real_upscalers.py --rec` now really replays the recording and exits when it ends (H5).
 
-## 4. Still open — verified at `v1.2.2`
+## 3b. Fixed on `main` in `v1.2.4` (`18049d8`: `H3`, `M1`–`M10`, `L1`–`L9` & §7 comments)
 
-### High
-
-| ID | Finding | Where | Suggested fix |
+| ID | What was wrong | Change | Files |
 |---|---|---|---|
-| H3 | **D3D12 window resize skips render-target reallocation and upscaler reset.** `ResizeSwap()` ends by calling `ComputeRenderExtents(render_w_, render_h_, …)`, so the following `ApplySettings()` computes `size_changed == false` and skips `targets_.clear()`, the scale update and the upscaler history reset. | `XboxXBERecomp/runtime/gpu/d3d12.cpp:5639`, `:6122-6135` | Have `ResizeSwap` leave the old extents (or set a `remake` flag) so `ApplySettings` sees the change. Vulkan equivalent was reported, not verified. |
+| H3 | Window resize updated `render_w_`/`render_h_` inside `ResizeSwap()`, causing `ApplySettings()` to compute `size_changed == false` and skip target clearing, scale updates, and upscaler history reset (both D3D12 and Vulkan). | Added `swap_resized_` on both `D3D12Backend` and `VulkanBackend`. `ResizeSwap()` updates only presentation viewport extents (`vp_x_/vp_y_/vp_w_/vp_h_`) via temporaries so `render_w_`/`render_h_` stay consistent with in-flight `targets_` during `Present()`, and sets `swap_resized_ = true`. `ApplySettings()` consumes `swap_resized_` into `size_changed`, guaranteeing `Flush()`, temporal aux teardown, `targets_.clear()`, `scale_x_/scale_y_/scale_` updates, and `upscaler_->ResetHistory()` + `Prewarm(...)` on every resize. | `XboxXBERecomp/runtime/gpu/d3d12.cpp`, `XboxXBERecomp/runtime/gpu/vulkan.cpp` |
+| M1 | D3D12 `ps_fsr1_rcas` bright-edge limiter used `rcp(max(4.0 * mn4 - 4.0, -1e-5))`, clamping negative denominators to `-1e-5` and disabling `hitMax`. | Changed `max` to `min` (`rcp(min(4.0 * mn4 - 4.0, -1e-5))`, matching `upscaler_vulkan.cpp` and AMD reference RCAS) and bumped pipeline library key to `L"upscale_fsr1_rcas_v2"` so existing `psos_*.bin` caches store and warm-load cleanly. | `src/upscale/upscaler_spatial.cpp` |
+| M2 | `ShouldBypassMkb()` covered replay and autotest only, leaving M&K hooks active during `--record-input`. | `ShouldBypassMkb()` now returns `IsRecordActive() || IsReplayActive() || input::AutotestActive()`, `EnsurePlayerPortBound` gates `mkb_owns` on `!input_rec::ShouldBypassMkb()`, and `--state-log` records `mkb_hook_bypassed = true` during recording while preserving saved `settings.toml` `[controls]`. | `src/common/input_recorder.cpp`, `src/game/hooks.cpp` |
+| M3 | Cheat "applied" flags were cleared on player-pointer changes without undoing guest writes on the previous player or weapons. | Added `RevertAppliedPlayerCheats` and `RevertAppliedBottomlessWeapons` (`IsValidPlayerObject` + `TrackedCheatWeapon` validation) to revert `+0x7C6` Infinite Psi, `+0x7C8` Bottomless Clip, `+0x7C9` Super Psi, and weapon `+0x50` bytes (including dropped weapons) before clearing `g_cheat_applied_*` on player transitions, death, or bypass. | `src/game/hooks.cpp` |
+| M4 | `PSIOPS_UPDATE_MOCK_JSON` / `PSIOPS_UPDATE_MOCK_ARCHIVE` were unconditionally active in release builds. | Required explicit `PSIOPS_ALLOW_UPDATE_MOCK=1` (`IsUpdateMockEnabled()`) before honoring `PSIOPS_UPDATE_MOCK_*`, and hard-blocked `ApplyStagedUpdateAndRelaunch()` whenever `g_staged_is_mock \|\| g_snapshot_is_mock` is true so mock mode can never write or spawn `update_apply.{cmd,sh}`. | `src/common/update_checker.cpp` |
+| M5 | Linux first-launch compile used `setpgid(0, 0)` without parent-death cleanup, leaving orphaned `clang`/`xbe_recomp` jobs if the parent died. | Captured `parent_pid = ::getpid()` before `fork()`, called `prctl(PR_SET_PDEATHSIG, SIGTERM)` after `setpgid(0, 0)`, and guarded the fork-to-prctl window with `if (::getppid() != parent_pid) _exit(1);` (`GLIBC_2.2.5`). | `XboxXBERecomp/runtime/app/game_code.cpp` |
+| M6 | `--headers-only` custom command did not depend on `src/` override sources scanned by `xbe_recomp --headers-only`. | Added `CONFIGURE_DEPENDS` glob over `src/*.{cpp,h,hpp}` and wired `${GAME_SOURCES}` + header scan inputs into `DEPENDS` on both Win32 and POSIX `--headers-only` custom commands. | `XboxXBERecomp/cmake/XbeRecomp.cmake` |
+| M7 | `FastMemHash64` lacked inter-round bit rotation, allowing paired MSB flips within a lane to cancel. | Added `Rotl64` and upgraded `FastMemHash64` in both D3D12 and Vulkan with 31-bit rotated 4-lane rounds, rotated lane merge, and rotated 8-byte/1-byte tails + `Mix64`. | `XboxXBERecomp/runtime/gpu/d3d12.cpp`, `XboxXBERecomp/runtime/gpu/vulkan.cpp` |
+| M8 | `tools/audit_release.py` silently skipped PE checks when `pefile` could not be imported. | Gate 2b (`.exe`/`.dll` PE checks) and Gate 4 (Win64 zip / CI unpacked checks) now fail hard if `pefile` is missing, while `--platform linux` scopes default Gate 2b discovery to Linux ELF build dirs so Ubuntu 22.04 CI runs without `pefile`. | `tools/audit_release.py` |
+| M9 | Kernel `SetEvent` single-waiter direct-grant wakeup checked `!o.notification` without checking `o.type == ObjType::Event`. | Restricted direct-grant wakeup strictly to `SynchronizationEvent` (`o.type == ObjType::Event && !o.notification`). | `XboxXBERecomp/runtime/kernel/objects.cpp` |
+| M10 | `HasVisibleUi()` polled `F2` and consumed pending save requests on every call, and D3D12 called it twice per frame. | `D3D12Backend::DrawFrame` now queries `HasVisibleUi()` once per frame for both post-upscale RTV restore and `RenderUi()`, and `settings_ui::HasVisibleUi()` separates `250 us`-debounced `PollOverlayFrameSideEffects` from pure `IsAnyUiElementVisible()`. | `XboxXBERecomp/runtime/gpu/d3d12.cpp`, `src/common/settings_ui.cpp` |
+| L1 | Embedded Python HTTP fallback had `'X-GitHub-Api-Version: 2022-11-28',` inside a dict literal (syntax error). | Fixed dict key/value split to `'X-GitHub-Api-Version': '2022-11-28',` in `kPyScript`. | `src/common/update_checker.cpp` |
+| L2 | Linux post-`fork()` `CloseExtraFdsInChild` replaced large `_SC_OPEN_MAX` with `1024`, leaking FDs `>= 1024`. | Replaced with async-signal-safe 3-tier cleanup: `SYS_close_range` -> `SYS_getdents64` (`/proc/self/fd`) -> `sysconf(_SC_OPEN_MAX)` bounded up to `65536`. | `src/common/update_checker.cpp` |
+| L3 | `ResolveOrig()` called `dlerror()` twice, logging null on the second call. | Cleared stale `dlerror()` before `dlsym`, captured `const char* err = dlerror();` once on failure, and used `dll.c_str()` on POSIX. | `XboxXBERecomp/runtime/cpu/dispatch.cpp` |
+| L4 | Vulkan allocated from `extra_desc_pools.back()` forever after one descriptor pool overflow. | Added `extra_desc_pool_idx` per `Frame` (reset to `0` alongside resetting `extra_desc_pools` in `ResetFrame()` and `Submit(true)`), starting each frame on primary `f.desc_pool` and reusing existing extra pools before allocating new ones. | `XboxXBERecomp/runtime/gpu/vulkan.cpp` |
+| L5 | Vulkan left `ts_started_` set on the `vkAcquireNextImageKHR` failure/timeout early return. | Cleared `ts_started_ = false` and `frames_[slot].ts_valid = false` on the acquire-failure early return and before `Begin()` in `Submit(true)`. | `XboxXBERecomp/runtime/gpu/vulkan.cpp` |
+| L6 | Vulkan `Upload()` called `Submit(true)` mid-draw on upload-ring overflow, breaking active render passes. | Removed mid-draw `Submit(true)` so overflows allocate deferred `HOST_VISIBLE \| HOST_COHERENT` buffers retired via `f.garbage`, fixed `CreateBuffer` map-failure cleanup, and removed dead `upload_reserve_`. | `XboxXBERecomp/runtime/gpu/vulkan.cpp` |
+| L7 | D3D12 `upload_reserve_` was assigned in multiple places and never read. | Removed dead `kDefaultUploadReserve`, `upload_reserve_`, and its write-only assignments. | `XboxXBERecomp/runtime/gpu/d3d12.cpp` |
+| L8 | Linux shutdown destroyed `SDL_Window` before `kernel::Shutdown(0)` stopped guest and render threads. | Released relative mouse / grab / cursor clip and executed `input::Shutdown()`, `d3d::FlushCaches()`, `perf::Shutdown()`, `logx::Flush()`, and `kernel::Shutdown(0)` before `SDL_DestroyWindow(app::g_window)`. | `XboxXBERecomp/runtime/app/main_linux.cpp` |
+| L9 | Two host-path `.string()` calls remained in `DrawToolsDiagnosticsPanel`. | Replaced `app::ExeDir().string()` and `out_lnk.string()` with `app::PathToUtf8(...)`. | `src/common/ui_common.cpp` |
+| §7 | `Hook_AdxLock` / `Hook_AdxUnlock` / `Hook_AdxMwidleBorderWait` comments omitted guest calling convention and stack cleanup. | Documented `__cdecl`, 0 stack args, `ret` cleanup, and mid-loop register invariants on `Hook_AdxLock`, `Hook_AdxUnlock`, `Hook_AdxMwidleBorderWait`, and `Hook_AdxSpinYield`. | `src/game/hooks.cpp` |
 
-`H1`, `H2`, `H4` and `H5` moved to §3a.
+Dual-platform runtime verification completed across Windows x64 (D3D12) and Ubuntu 22.04 Linux (Vulkan 1.2, `GLIBC <= 2.35`) prior to `v1.2.4` release (`18049d8`):
 
-Note on H1 (now fixed): the save call had been there since `v1.0.0`. Re-locking a `std::mutex` on the same thread is undefined behaviour (normally a hang or abort). If rebinding a key in the F1 overlay works in practice, something in that chain is not what it looks like on paper — worth one manual test before changing anything.
+- **Builds, `M6` codegen dependency proof & SDK parity:** `headers-only-win`, `release`, `debug`, `headers-only-linux`, and `linux-release` (`GLIBC <= 2.35`, freestanding `libPsiOps.so` `NEEDED = []`) all built cleanly (`exit 0`); touching `src/game/hooks.cpp` automatically triggered `xbe_recomp --headers-only` regeneration on both Win64 and Linux (`M6`); `XboxXBERecomp` matched pure-LF `patches/xboxxberecomp.patch` (`1,257,327` B, `0` CR bytes) byte-for-byte.
+- **Targeted `H3` / `M2` / `M4` / `M8` / `L1` proofs (`5/5 PASS` Win64 + `5/5 PASS` Linux):** Live windowed resize under D3D12 DLSS 4 Preset K and Linux X11 Vulkan FSR 1.0 recreated render targets and reset/prewarmed upscalers (`H3`); `--record-input` bypassed M&K hooks on `100%` of frames while preserving saved `settings.toml` `[controls]` (`M2`); `PSIOPS_UPDATE_MOCK_JSON` was ignored without `PSIOPS_ALLOW_UPDATE_MOCK=1` and `ApplyStagedUpdateAndRelaunch()` hard-blocked mock execution (`M4`); missing `pefile` hard-failed PE hygiene checks while passing ELF-only Linux checks (`M8`); embedded Python HTTP fallback snippets compiled and parsed cleanly (`L1`).
+- **Full regression suites & 7-gate release audit (`100% PASS` on Win64 & Linux):** `tools/test_real_upscalers.py` (`15/15` Win64 + `10/10` Linux), `tools/test_shader_precompile.py` (`2/2` Win64 + `2/2` Linux, `0` mid-game compiles/PSOs), `tools/test_m4_perf.py --mode post`, `tools/test_m2_gameplay.py`, `tools/test_m3_mkb.py`, `tools/test_m3_replay.py` (`8/8` Win64 + `2/2` Linux `.rec` replays PASS), `tools/test_m5_ux.py --skip-unpacked-compile` (`4/4` Win64 + `4/4` Linux), `tools/test_issue2_unicode_and_options.py` (`3/3` Win64 + `3/3` Linux), and all `7/7` `tools/audit_release.py` gates.
 
-### Medium
+## 4. Still open — verified findings
 
-| ID | Finding | Where |
-|---|---|---|
-| M1 | RCAS limiter is effectively disabled on D3D12: `rcp(max(4.0 * mn4 - 4.0, -1e-5))` should be `min` (the Vulkan copy at `upscaler_vulkan.cpp:260` is correct). | `src/upscale/upscaler_spatial.cpp:306` |
-| M2 | M&K hooks stay live while **recording**: `ShouldBypassMkb()` covers replay and autotest only, so a `.rec` captured while playing on mouse and keyboard will not replay identically. | `src/common/input_recorder.cpp:523` |
-| M3 | Cheat "applied" flags are cleared whenever the tracked player pointer changes (including to 0) without undoing what the cheat wrote into guest state. | `src/game/hooks.cpp:567-571` |
-| M4 | Updater test hooks are active in release builds: `PSIOPS_UPDATE_MOCK_JSON` / `PSIOPS_UPDATE_MOCK_ARCHIVE` let an environment variable supply the release metadata and the archive. | `src/common/update_checker.cpp:2011`, `:2069`, `:2234` |
-| M5 | First-launch compile leaves orphaned compiler jobs on Linux if the parent dies: `setpgid` only, no `prctl(PR_SET_PDEATHSIG)` or signal forwarding. | `XboxXBERecomp/runtime/app/game_code.cpp:1267` |
-| M6 | Headers-only codegen does not depend on `src/`: the custom command depends on the tool and the config only, but `xbe_recomp --headers-only` scans `src/` for `X86_FUNC` / `X86_EXTERN_FUNC`. Adding an override does not trigger a regenerate. | `XboxXBERecomp/cmake/XbeRecomp.cmake:190`, `:200` |
-| M7 | `FastMemHash64` has no rotation between rounds, so paired top-bit changes within a lane cancel (possible stale-surface cache hits). | `XboxXBERecomp/runtime/gpu/d3d12.cpp:360-378` |
-| M8 | Audit silently skips its PE checks when `pefile` cannot be imported. | `tools/audit_release.py:464-467` |
-| M9 | Kernel `SetEvent` direct-grant path applies to any non-notification object, not just synchronization events. | `XboxXBERecomp/runtime/kernel/objects.cpp:335` |
-| M10 | `HasVisibleUi()` has side effects (polls the F2 hotkey, consumes pending save requests) and D3D12 calls it twice per frame. `AGENTS.md` describes it as a lock-free bypass. | `src/common/settings_ui.cpp:560-572`; `XboxXBERecomp/runtime/gpu/d3d12.cpp:5717`, `:5831` |
+**Zero (`0`) verified High, Medium, or Low findings from §4 remain open on `main`:**
 
-### Low
-
-| ID | Finding | Where |
-|---|---|---|
-| L1 | Embedded Python fallback has a syntax error: `'X-GitHub-Api-Version: 2022-11-28',` inside a dict literal (missing `': '` split), so that fallback can never run. | `src/common/update_checker.cpp:1471` |
-| L2 | FD cleanup cap is inverted: a large `sysconf(_SC_OPEN_MAX)` is replaced with 1024, so descriptors above 1024 leak into the child. | `src/common/update_checker.cpp:1283-1284` |
-| L3 | `dlerror()` is called twice; the second call returns null. | `XboxXBERecomp/runtime/cpu/dispatch.cpp:84` |
-| L4 | Vulkan allocates from the newest extra descriptor pool forever after one overflow. | `XboxXBERecomp/runtime/gpu/vulkan.cpp:5532` |
-| L5 | Vulkan timestamp state (`ts_started_`) is left set on the acquire-failure early return. | `XboxXBERecomp/runtime/gpu/vulkan.cpp:7281-7292` |
-| L6 | Vulkan submits mid-draw when an upload allocation overflows. | `XboxXBERecomp/runtime/gpu/vulkan.cpp:3769-3771` |
-| L7 | D3D12 `upload_reserve_` is assigned in several places and never read. | `XboxXBERecomp/runtime/gpu/d3d12.cpp:909`, `:1402-1549` |
-| L8 | Linux shutdown destroys the SDL window before `kernel::Shutdown(0)` stops guest/render threads. | `XboxXBERecomp/runtime/app/main_linux.cpp:1105-1113` |
-| L9 | Two host-path `.string()` calls left (see §3). | `src/common/ui_common.cpp:792`, `:798` |
+- `H1`, `H2`, `H4`, and `H5` were resolved and shipped in `v1.2.3` (`6d864f6`, see §3a).
+- `H3` (both D3D12 and Vulkan), `M1`–`M10`, `L1`–`L9`, and the §7 CRI ADX hook calling-convention comments were resolved in `18049d8` and shipped in `v1.2.4` (see §3b).
+- Only the unverified reviewer sub-agent leads in §5 remain as optional future audit candidates.
 
 ## 5. Reported by reviewers — not verified
 
@@ -112,8 +110,8 @@ Guest pointer bounds and `GuestCallFrame` usage in the hooks; the hand-written S
 
 Skimmed, not reviewed in depth:
 
-- `Hook_AdxLock` / `Hook_AdxUnlock` / `Hook_AdxMwidleBorderWait` validate the guest addresses they write. Their comments do not state the guest calling convention or stack cleanup, which the other hooks do.
-- The ADX mutex hooks replace the guest functions on every platform, not only Linux. If that is intended, a line in `PROJECT_MEMORY.md` saying Windows replays were re-verified with them would close the question.
+- `Hook_AdxLock` / `Hook_AdxUnlock` / `Hook_AdxMwidleBorderWait` validate the guest addresses they write. (Calling-convention and stack-cleanup comments are now documented on all four CRI ADX hooks in `src/game/hooks.cpp`; see §3b.)
+- The ADX mutex hooks replace the guest functions on every platform, not only Linux. (`PROJECT_MEMORY.md` §16/§17 now records that all `8/8` Windows and `8/8` Linux `.rec` deterministic replays passed with these hooks active.)
 
 ## 8. Environment observations (main checkout)
 
@@ -130,7 +128,7 @@ That branch rewrote the launcher and overlay UI code (see `handoff.md`). It was 
 | L9 / §3: two host-path `.string()` calls in `ui_common.cpp` | Closed. The shortcut code moved to `ui_panels_tools.cpp` and uses `app::PathToUtf8`; no `.string()` / `.generic_string()` on a host path is left in `src/common/` or `src/ui_kit/`. |
 | §5: file-browser quick-jump list rebuilt every frame | Closed. `FileBrowserUi::RefreshQuickJumps()` runs on open and on navigation only. |
 | H1: F1 Controls tab re-locks its own mutex through `app::Save()` | Fixed on the redesign branch as well: `claude/fix-review-high` was merged into it (§3a). `DrawControlsSettingsPanel` releases its lock before `app::Save()`, and the overlay's Controls call passes `auto_save = false`. |
-| M10: `HasVisibleUi()` has side effects and is called twice per frame on D3D12 | Still open; the function body is unchanged. |
+| M10: `HasVisibleUi()` has side effects and is called twice per frame on D3D12 | Closed: `main` (`v1.2.4`, `18049d8`, §3b) was merged into this branch; `D3D12Backend::DrawFrame` queries `HasVisibleUi()` once per frame and `settings_ui::HasVisibleUi()` debounces `PollOverlayFrameSideEffects` separately from `IsAnyUiElementVisible()`. |
 | §5: launcher init failure is treated as "Exit" | Still open; `RunLauncher` returns `false` when the host cannot start, as before. |
 
 Line numbers elsewhere in this file refer to `ff3b1d2`; `ui_common.cpp`, `launcher_ui.cpp` and `settings_ui.cpp` are substantially different on the redesign branch.

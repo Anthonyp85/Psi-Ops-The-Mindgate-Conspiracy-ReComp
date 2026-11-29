@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -923,10 +924,16 @@ std::mutex g_worker_join_mutex;
 UpdateStatusSnapshot g_snapshot{};
 fs::path g_staged_root_dir;
 fs::path g_staging_dir;
+bool g_snapshot_is_mock = false;
+bool g_staged_is_mock = false;
 std::atomic<uint64_t> g_live_downloaded_bytes{0};
 std::atomic<bool> g_worker_active{false};
 std::atomic<bool> g_shutdown_requested{false};
 std::thread g_worker;
+
+bool IsUpdateMockEnabled() {
+    return TrimAscii(GetEnvUtf8("PSIOPS_ALLOW_UPDATE_MOCK")) == "1";
+}
 
 #ifdef _WIN32
 struct WinHttpCancelSlot {
@@ -1280,9 +1287,84 @@ bool HttpDownloadFilePlatform(const std::string& url, const fs::path& dest_file,
 #else  // !_WIN32 (Native Linux x86_64 — fork + execvp + pipe, zero DT_NEEDED bloat)
 
 void CloseExtraFdsInChild(int keep_fd = -1) {
+#ifdef SYS_close_range
+    constexpr long kSysCloseRange = SYS_close_range;
+#elif defined(__x86_64__)
+    constexpr long kSysCloseRange = 436;
+#else
+    constexpr long kSysCloseRange = -1;
+#endif
+    if constexpr (kSysCloseRange > 0) {
+        if (keep_fd < 3) {
+            if (syscall(kSysCloseRange, 3u, ~0u, 0u) == 0) return;
+        } else {
+            bool ok = true;
+            if (keep_fd > 3 && syscall(kSysCloseRange, 3u, static_cast<unsigned int>(keep_fd - 1), 0u) != 0) {
+                ok = false;
+            }
+            if (ok && syscall(kSysCloseRange, static_cast<unsigned int>(keep_fd + 1), ~0u, 0u) == 0) {
+                return;
+            }
+        }
+    }
+
+#ifdef SYS_getdents64
+    int dir_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd >= 0) {
+        struct LinuxDirent64 {
+            uint64_t d_ino;
+            int64_t d_off;
+            unsigned short d_reclen;
+            unsigned char d_type;
+            char d_name[1];
+        };
+        for (int pass = 0; pass < 64; ++pass) {
+            int to_close[256];
+            int n_close = 0;
+            alignas(8) char dent_buf[4096];
+            while (n_close < 256) {
+                long nread = syscall(SYS_getdents64, dir_fd, dent_buf, sizeof(dent_buf));
+                if (nread <= 0) break;
+                long bpos = 0;
+                while (bpos < nread && n_close < 256) {
+                    const auto* d = reinterpret_cast<const LinuxDirent64*>(dent_buf + bpos);
+                    if (d->d_reclen == 0) break;
+                    const char* s = d->d_name;
+                    if (s[0] >= '0' && s[0] <= '9') {
+                        long v = 0;
+                        bool digits_only = true;
+                        for (size_t i = 0; s[i] != '\0'; ++i) {
+                            if (s[i] < '0' || s[i] > '9' || v > 100000000L) {
+                                digits_only = false;
+                                break;
+                            }
+                            v = v * 10 + (s[i] - '0');
+                        }
+                        if (digits_only && v >= 3 && v != dir_fd && v != keep_fd) {
+                            to_close[n_close++] = static_cast<int>(v);
+                        }
+                    }
+                    bpos += d->d_reclen;
+                }
+            }
+            if (n_close == 0) break;
+            for (int i = 0; i < n_close; ++i) {
+                close(to_close[i]);
+            }
+            if (lseek(dir_fd, 0, SEEK_SET) < 0) break;
+        }
+        close(dir_fd);
+        return;
+    }
+#endif
+
     long max_fd = sysconf(_SC_OPEN_MAX);
-    if (max_fd < 0 || max_fd > 4096) max_fd = 1024;
-    for (int fd = 3; fd < int(max_fd); ++fd) {
+    if (max_fd < 3) {
+        max_fd = 1024;
+    } else if (max_fd > 65536) {
+        max_fd = 65536;
+    }
+    for (int fd = 3; fd < static_cast<int>(max_fd); ++fd) {
         if (fd != keep_fd) close(fd);
     }
 }
@@ -1468,7 +1550,7 @@ HttpTextResponse HttpGetTextPlatform(const std::string& url) {
             "if not u.lower().startswith('https://'): sys.exit(2)\n"
             "req = urllib.request.Request(u, headers={\n"
             "  'Accept': 'application/vnd.github+json',\n"
-            "  'X-GitHub-Api-Version: 2022-11-28',\n"
+            "  'X-GitHub-Api-Version': '2022-11-28',\n"
             "  'User-Agent': '" PSIOPS_USER_AGENT "'\n"
             "})\n"
             "try:\n"
@@ -2008,7 +2090,7 @@ UpdateStatusSnapshot EvaluateReleaseJson(const std::string& json_text, bool manu
 }
 
 bool ShouldAutoCheckForUpdates() {
-    if (!TrimAscii(GetEnvUtf8("PSIOPS_UPDATE_MOCK_JSON")).empty()) {
+    if (IsUpdateMockEnabled() && !TrimAscii(GetEnvUtf8("PSIOPS_UPDATE_MOCK_JSON")).empty()) {
         return true;
     }
     std::string disable_env = LowerAscii(TrimAscii(GetEnvUtf8("PSIOPS_DISABLE_UPDATE_CHECK")));
@@ -2065,8 +2147,12 @@ void StartUpdateCheck(bool manual) {
         }
     }
 
-    // Offline deterministic mock support (evaluated synchronously so UI captures are race-free)
-    std::string mock = TrimAscii(GetEnvUtf8("PSIOPS_UPDATE_MOCK_JSON"));
+    // Offline deterministic mock support (requires explicit PSIOPS_ALLOW_UPDATE_MOCK=1 opt-in; staging-only).
+    const std::string raw_mock = TrimAscii(GetEnvUtf8("PSIOPS_UPDATE_MOCK_JSON"));
+    if (!raw_mock.empty() && !IsUpdateMockEnabled()) {
+        LOGW("update_checker: ignoring PSIOPS_UPDATE_MOCK_JSON because PSIOPS_ALLOW_UPDATE_MOCK=1 is not set");
+    }
+    const std::string mock = IsUpdateMockEnabled() ? raw_mock : std::string{};
     if (!mock.empty()) {
         UpdateStatusSnapshot result{};
         if (mock.front() == '{' || mock.front() == '[') {
@@ -2087,6 +2173,10 @@ void StartUpdateCheck(bool manual) {
         }
         std::lock_guard<std::mutex> lk(g_state_mutex);
         g_snapshot = std::move(result);
+        g_snapshot_is_mock = true;
+        g_staged_is_mock = false;
+        g_staged_root_dir.clear();
+        g_staging_dir.clear();
         LOGR("update_checker: evaluated mock JSON -> state=%s latest=%s",
              UpdateStateName(g_snapshot.state), g_snapshot.latest_tag.c_str());
         return;
@@ -2099,6 +2189,10 @@ void StartUpdateCheck(bool manual) {
     g_worker_active.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(g_state_mutex);
+        g_snapshot_is_mock = false;
+        g_staged_is_mock = false;
+        g_staged_root_dir.clear();
+        g_staging_dir.clear();
         g_snapshot.state = UpdateState::Checking;
         g_snapshot.manual_check = manual;
         g_snapshot.current_version = PSIOPS_VERSION_STR;
@@ -2174,6 +2268,7 @@ bool StartDownloadAndStageUpdate() {
     std::string asset_sha256;
     std::string latest_tag;
     uint64_t expected_size = 0;
+    bool snapshot_is_mock = false;
 
     {
         std::lock_guard<std::mutex> lk(g_state_mutex);
@@ -2204,6 +2299,7 @@ bool StartDownloadAndStageUpdate() {
         asset_sha256 = g_snapshot.asset_sha256;
         latest_tag = g_snapshot.latest_tag;
         expected_size = g_snapshot.asset_size;
+        snapshot_is_mock = g_snapshot_is_mock;
     }
 
     std::lock_guard<std::mutex> join_lk(g_worker_join_mutex);
@@ -2215,12 +2311,15 @@ bool StartDownloadAndStageUpdate() {
 
     {
         std::lock_guard<std::mutex> lk(g_state_mutex);
+        g_staged_is_mock = false;
+        g_staged_root_dir.clear();
+        g_staging_dir.clear();
         g_snapshot.state = UpdateState::Downloading;
         g_snapshot.downloaded_bytes = 0;
         g_snapshot.status_message = "Downloading " + asset_name + "...";
     }
 
-    g_worker = std::thread([asset_url, asset_name, asset_sha256, latest_tag, expected_size]() mutable {
+    g_worker = std::thread([asset_url, asset_name, asset_sha256, latest_tag, expected_size, snapshot_is_mock]() mutable {
         fs::path exe_dir = app::ExeDir();
         fs::path staging_dir = exe_dir / "update_staging";
         std::error_code ec;
@@ -2240,8 +2339,13 @@ bool StartDownloadAndStageUpdate() {
         std::string err;
         bool dl_ok = false;
 
-        std::string mock_archive = TrimAscii(GetEnvUtf8("PSIOPS_UPDATE_MOCK_ARCHIVE"));
-        if (!mock_archive.empty()) {
+        const std::string raw_mock_archive = TrimAscii(GetEnvUtf8("PSIOPS_UPDATE_MOCK_ARCHIVE"));
+        if (!raw_mock_archive.empty() && !IsUpdateMockEnabled()) {
+            LOGW("update_checker: ignoring PSIOPS_UPDATE_MOCK_ARCHIVE because PSIOPS_ALLOW_UPDATE_MOCK=1 is not set");
+        }
+        const std::string mock_archive = IsUpdateMockEnabled() ? raw_mock_archive : std::string{};
+        const bool used_mock_archive = !mock_archive.empty();
+        if (used_mock_archive) {
 #ifdef _WIN32
             fs::path src_arch(ui_common::Utf8ToWideStr(mock_archive));
 #else
@@ -2327,6 +2431,7 @@ bool StartDownloadAndStageUpdate() {
             std::lock_guard<std::mutex> lk(g_state_mutex);
             g_staging_dir = staging_dir;
             g_staged_root_dir = staged_root;
+            g_staged_is_mock = snapshot_is_mock || used_mock_archive;
             g_snapshot.downloaded_bytes = actual_size;
             g_snapshot.state = UpdateState::ReadyToRestart;
             g_snapshot.status_message =
@@ -2438,6 +2543,13 @@ bool ApplyStagedUpdateAndRelaunch() {
     {
         std::lock_guard<std::mutex> lk(g_state_mutex);
         if (g_snapshot.state != UpdateState::ReadyToRestart || g_staged_root_dir.empty()) {
+            return false;
+        }
+        if (g_staged_is_mock || g_snapshot_is_mock) {
+            g_snapshot.state = UpdateState::Error;
+            g_snapshot.status_message =
+                "Refusing to apply or relaunch a mock update (PSIOPS_UPDATE_MOCK_* is staging-only).";
+            LOGW("update_checker: blocked ApplyStagedUpdateAndRelaunch() for mock update");
             return false;
         }
         staged_root = g_staged_root_dir;

@@ -303,7 +303,7 @@ float4 ps_fsr1_rcas(VsOut i) : SV_Target {
     float3 mn4 = min(min(b, d), min(f, h));
     float3 mx4 = max(max(b, d), max(f, h));
     float3 hitMin = min(mn4, e) * rcp(max(4.0 * mx4, 1e-5));
-    float3 hitMax = (1.0 - max(mx4, e)) * rcp(max(4.0 * mn4 - 4.0, -1e-5));
+    float3 hitMax = (1.0 - max(mx4, e)) * rcp(min(4.0 * mn4 - 4.0, -1e-5));
     float3 lobeRGB = max(-hitMin, hitMax);
     float sharp = saturate(Params.x);
     float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharp * nz;
@@ -704,7 +704,7 @@ bool SpatialD3D12::Init(ID3D12Device* dev, const gpu::UpscalerHostOps& host) {
               impl_->CreateGraphicsPso(vs, "ps_cas", L"upscale_cas", kBbFmt, impl_->pso_cas) &&
               impl_->CreateGraphicsPso(vs, "ps_fsr1_easu", L"upscale_fsr1_easu", DXGI_FORMAT_R8G8B8A8_UNORM,
                                        impl_->pso_fsr1_easu) &&
-              impl_->CreateGraphicsPso(vs, "ps_fsr1_rcas", L"upscale_fsr1_rcas", kBbFmt, impl_->pso_fsr1_rcas) &&
+              impl_->CreateGraphicsPso(vs, "ps_fsr1_rcas", L"upscale_fsr1_rcas_v2", kBbFmt, impl_->pso_fsr1_rcas) &&
               impl_->CreateGraphicsPso(vs, "ps_nis", L"upscale_nis", kBbFmt, impl_->pso_nis);
     if (!ok) {
         LOGE("upscale: failed creating D3D12 spatial upscaler PSOs");
