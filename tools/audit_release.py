@@ -264,7 +264,7 @@ BINARY_PATH_LEAK_REGEXES: list[tuple[str, re.Pattern[str]]] = [
     ("windows_users_path", re.compile(r"[A-Za-z]:[/\\]Users[/\\][A-Za-z0-9_. -]+", re.IGNORECASE)),
     ("posix_home_or_users_path", re.compile(_POSIX_ANCHOR + r"/(?:home|Users)/[A-Za-z0-9_.-]+[/\\]")),
     ("wsl_mnt_path", re.compile(_POSIX_ANCHOR + r"/mnt/[A-Za-z]/[A-Za-z0-9_.-]+")),
-    ("worktree_or_agent_dir", re.compile(r"(?:[/\\]\.gemini[/\\]|[/\\]worktrees[/\\][0-9a-f-]{8,})", re.IGNORECASE)),
+    ("worktree_or_agent_dir", re.compile(r"(?:[/\\]\.(?:gemini|claude)[/\\]|[/\\]worktrees[/\\][A-Za-z0-9_.-]{4,})", re.IGNORECASE)),
     ("cmake_build_dir", re.compile(r"(?:^|[/\\])out[/\\]build(?:[/\\]|$)", re.IGNORECASE)),
     ("fetchcontent_deps_dir", re.compile(r"(?:^|[/\\])_deps[/\\][A-Za-z0-9_.-]+-(?:src|build)(?:[/\\]|$)", re.IGNORECASE)),
     ("abs_pdb_path", re.compile(r"(?:[A-Za-z]:[/\\]|" + _POSIX_ANCHOR + r"/)[A-Za-z0-9_./\\: -]{1,240}\.pdb\b", re.IGNORECASE)),
@@ -793,7 +793,7 @@ def run_gate_2_head_hygiene() -> GateResult:
             if needle not in lic_txt:
                 res.errors.append(f"LICENSE missing required text/exception clause: {needle!r}")
 
-    # THIRD_PARTY_NOTICES.md (all 12 attributions)
+    # THIRD_PARTY_NOTICES.md (all 14 attributions)
     tp_path = REPO_ROOT / "THIRD_PARTY_NOTICES.md"
     if not tp_path.is_file():
         res.errors.append("Missing THIRD_PARTY_NOTICES.md")
@@ -802,6 +802,7 @@ def run_gate_2_head_hygiene() -> GateResult:
         for dep in (
             "xboxxberecomp", "zydis", "toml++", "imgui", "sdl3", "glslang",
             "zlib", "llvm", "msvc", "fidelityfx", "nvidia", "xess",
+            "inter", "open font license", "phosphor",
         ):
             if dep not in tp_txt:
                 res.errors.append(f"THIRD_PARTY_NOTICES.md missing attribution for: {dep}")
@@ -1465,8 +1466,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--require-archives",
         action="store_true",
-        help="With --ci: fail Gate 4 when the packaged win64-launcher.zip is missing instead of falling back to the "
-        "unpacked build-tree check (use in CI right after release.bat).",
+        help="With --ci: require packaged release archives (includes Gate 3 source.zip on win64 and fails Gate 4 when "
+        "win64-launcher.zip is missing instead of falling back to the unpacked build-tree check).",
     )
     args = parser.parse_args(argv)
 
@@ -1477,7 +1478,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.platform == "linux":
             selected = {"1", "2", "2b", "5"}
         elif args.platform == "win64":
-            selected = {"1", "2", "2b", "4"}
+            selected = {"1", "2", "2b", "3", "4"} if args.require_archives else {"1", "2", "2b", "4"}
         else:
             selected = {"1", "2", "2b", "3", "4", "5"}
     else:

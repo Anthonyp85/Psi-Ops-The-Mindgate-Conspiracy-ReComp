@@ -96,6 +96,7 @@ class ShaderRunResult:
     mid_gameplay_dlss_feature_creates: int = 0
     mid_gameplay_shader_compiles: int = 0
     perf_compile_count: int = 0
+    perf_pso_create_count: int = 0
     perf_csv_shader_sum: int = 0
     summary_runtime_compiles: int = 0
     summary_runtime_psos: int = 0
@@ -192,7 +193,7 @@ def _analyze_run(
         res.summary_runtime_compiles = int(m_sum.group("runtime_compiles"))
         res.summary_runtime_psos = int(m_sum.group("runtime_psos"))
     else:
-        res.warnings.append("Missing 'session shader summary' log line in psiops.log.")
+        res.errors.append("Missing 'session shader summary' log line in psiops.log.")
 
     # 5. Parse DLSS 4 boot prewarming vs mid-gameplay feature creation
     boot_dlss_creates = len(DLSS_CREATE_RE.findall(boot_log))
@@ -224,10 +225,11 @@ def _analyze_run(
         res.total_presents = int(meta.get("total_presents", 0) or 0)
         res.gameplay_frames = int(phases.get("gameplay_active", {}).get("frames", 0) or 0)
         # A missing zero-gated counter must fail the run, never read as a passing 0.
-        for required_key in ("compile_count", "sync_present_cache_writes"):
+        for required_key in ("compile_count", "pso_create_count", "sync_present_cache_writes"):
             if required_key not in shaders:
                 res.errors.append(f"perf.json is missing shaders.{required_key}.")
         res.perf_compile_count = int(shaders.get("compile_count", 0) or 0)
+        res.perf_pso_create_count = int(shaders.get("pso_create_count", 0) or 0)
         res.sync_present_cache_writes = int(shaders.get("sync_present_cache_writes", 0) or 0)
         csv_path_str = str(meta.get("csv_path", "") or "")
         csv_path = Path(csv_path_str) if csv_path_str else perf_json_path.with_name(perf_json_path.stem + ".frames.csv")
@@ -256,9 +258,13 @@ def _analyze_run(
             res.errors.append(f"Cold boot AOT built 0 PSOs (expected > 0).")
     else:
         if not res.aot_cached_skip:
-            res.warnings.append("Warm run did not take fast AOT cached skip path.")
+            res.errors.append("Warm run did not take fast AOT cached skip path.")
         if res.aot_shaders_compiled != 0:
             res.errors.append(f"Warm run compiled {res.aot_shaders_compiled} shaders at boot (expected 0).")
+        if res.perf_pso_create_count != 0:
+            res.errors.append(
+                f"Warm run perf.json reported shaders.pso_create_count={res.perf_pso_create_count} (expected 0)."
+            )
 
     if res.mid_gameplay_shader_compiles != 0:
         res.errors.append(

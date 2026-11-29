@@ -3,6 +3,7 @@
 
 #include "app/app.h"
 #include "common/input_recorder.h"
+#include "common/launcher_prefs.h"
 #include "common/launcher_ui.h"
 #include "common/mkb_input.h"
 #include "common/settings_ui.h"
@@ -616,6 +617,7 @@ void OnPsiOpsLoadSettings(const void* toml_table) {
     LoadGuestGameOptions(toml_table);
     psiops::cheats::LoadSettings(toml_table);
     psiops::ui_aspect::LoadSettings(toml_table);
+    launcher_prefs::Load(toml_table);
 }
 
 void OnPsiOpsSaveSettings(void* toml_table) {
@@ -624,12 +626,21 @@ void OnPsiOpsSaveSettings(void* toml_table) {
     SaveGuestGameOptions(toml_table);
     psiops::cheats::SaveSettings(toml_table);
     psiops::ui_aspect::SaveSettings(toml_table);
+    launcher_prefs::Save(toml_table);
 }
 
 void OnPsiOpsShutdown() {
     psiops::ShutdownUpdateChecker();
     mkb::Shutdown();
     input_rec::Shutdown();
+}
+
+// Game window hook: mouse / raw-input binding first, then the overlay's kit fonts. The SDK calls it right after
+// it creates the game's Dear ImGui context (before boot, so before the GPU backend first builds the font atlas)
+// and again whenever the window is reopened; only that first call loads fonts.
+void OnPsiOpsWindow(void* window_handle) {
+    mkb::OnWindowCreated(window_handle);
+    settings_ui::LoadOverlayFonts();
 }
 
 void OnPsiOpsInit() {
@@ -662,7 +673,7 @@ const app::GameInfo app::kGame = {
     .save = OnPsiOpsSaveSettings,
     .init = OnPsiOpsInit,
     .loaded = nullptr,
-    .window = mkb::OnWindowCreated,
+    .window = OnPsiOpsWindow,
     .message = mkb::OnWindowMessage,
     .ui = settings_ui::Draw,
     .pad = OnPsiOpsPad,

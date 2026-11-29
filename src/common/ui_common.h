@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Shared Mindgate/Psi-Ops ImGui dark visual theme, font loading, BMP capture writer,
-// gamepad navigation helpers, and live-synced Settings panels shared between
+// Shared BMP capture writer, gamepad navigation helpers, and live-synced Settings panels shared between
 // the 6-Tab Pre-Game Launcher and the in-game F1 / BACK+L3 Overlay.
 
 #pragma once
@@ -20,13 +19,11 @@
 #include "common/version.h"
 #include "upscale/upscaler_common.h"
 
+namespace ui_kit {
+struct SettingMeta;
+}  // namespace ui_kit
+
 namespace ui_common {
-
-// Applies the dark Mindgate/Psi-Ops cyan-slate ImGui theme scaled to dpi_scale.
-void ApplyMindgateTheme(float dpi_scale);
-
-// Loads a crisp OS sans-serif font (Segoe UI on Win64, DejaVu/Liberation Sans on Linux) scaled by dpi_scale.
-void LoadUiFont(ImGuiIO& io, float dpi_scale);
 
 // Writes a 32-bit uncompressed BMP file (supports both BGRA and RGBA pixel layouts, top-down or bottom-up).
 bool WriteBmp32File(const std::filesystem::path& path, uint32_t width, uint32_t height, const uint8_t* pixels,
@@ -45,6 +42,16 @@ void DrawAudioPanel(bool& dirty);
 void DrawInGameControlsOptionsPanel(bool& dirty);
 void DrawToolsDiagnosticsPanel(const upscale::PluginProbe& probe, bool in_game, std::string& action_status);
 void DrawCheatsPanel(float ui_scale, bool& dirty, std::string* out_status = nullptr);
+
+// Searchable setting tables, one per panel, for the launcher's search and quick find. A panel returns its
+// table once it draws launcher-kit rows (the ids and labels match those rows); a panel that still draws
+// plain Dear ImGui widgets returns null with a count of 0, and the launcher then wraps it in a card.
+const ui_kit::SettingMeta* GraphicsPanelSettings(int* count);
+const ui_kit::SettingMeta* DisplayPanelSettings(int* count);
+const ui_kit::SettingMeta* AudioPanelSettings(int* count);
+const ui_kit::SettingMeta* InGameControlsPanelSettings(int* count);
+const ui_kit::SettingMeta* ToolsPanelSettings(int* count);
+const ui_kit::SettingMeta* CheatsPanelSettings(int* count);
 
 // Gamepad poll edge-detector for UI navigation (D-Pad, A/B/X/Y, LB/RB tab switch, Start).
 struct GamepadNavEvents {

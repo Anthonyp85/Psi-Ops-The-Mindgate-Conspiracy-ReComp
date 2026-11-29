@@ -29,6 +29,7 @@ Measures and validates:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import os
@@ -76,6 +77,10 @@ class ElevenMetrics:
     # 7: Render / lock stalls
     lock_stalls: int = 0
     mid_frame_flushes: int = 0
+    phase_wait_res_frames: int = 0
+    phase_wait_res_ms_max: float = 0.0
+    frames_csv_present: bool = False
+    frames_csv_phase_rows: int = 0
     # 8: Shader / PSO compile stalls & async cache
     compile_count: int = 0
     compile_ms_total: float = 0.0
@@ -141,7 +146,27 @@ def _required_counter(section: dict[str, Any], section_name: str, keys: tuple[st
     return 0
 
 
-def extract_eleven_metrics(perf: dict[str, Any], phase_key: str, log_text: str = "") -> ElevenMetrics:
+def _resolve_frames_csv(meta: dict[str, Any], perf_json_path: Path | None) -> Path | None:
+    if perf_json_path is None:
+        return None
+    csv_path_str = str(meta.get("csv_path", "") or "")
+    if csv_path_str:
+        cand = Path(csv_path_str)
+        if cand.is_file():
+            return cand
+    frames_csv = perf_json_path.with_name(perf_json_path.stem + ".frames.csv")
+    if frames_csv.is_file():
+        return frames_csv
+    alt_csv = perf_json_path.with_suffix(".csv")
+    return alt_csv if alt_csv.is_file() else None
+
+
+def extract_eleven_metrics(
+    perf: dict[str, Any],
+    phase_key: str,
+    log_text: str = "",
+    perf_json_path: Path | None = None,
+) -> ElevenMetrics:
     meta = perf.get("meta", {})
     phase = perf.get("phases", {}).get(phase_key, {})
     workload = perf.get("workload", {})
@@ -168,6 +193,32 @@ def extract_eleven_metrics(perf: dict[str, Any], phase_key: str, log_text: str =
     missing = m.missing_keys
     m.lock_stalls = _required_counter(stalls, "stalls", ("lock_stalls", "render_waits_total"), missing)
     m.mid_frame_flushes = _required_counter(stalls, "stalls", ("mid_frame_flushes",), missing)
+
+    if phase_key == "gameplay_active":
+        for sp in perf.get("top_spikes_gameplay", []):
+            w_sp = float(sp.get("wait_res_ms", 0.0) or 0.0)
+            if w_sp > m.phase_wait_res_ms_max:
+                m.phase_wait_res_ms_max = w_sp
+
+    csv_path = _resolve_frames_csv(meta, perf_json_path)
+    if csv_path is not None and csv_path.is_file():
+        m.frames_csv_present = True
+        with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as cf:
+            for row in csv.DictReader(cf):
+                if phase_key != "overall" and row.get("phase") != phase_key:
+                    continue
+                m.frames_csv_phase_rows += 1
+                try:
+                    w_ms = float(row.get("wait_res_ms", "0") or 0.0)
+                except ValueError:
+                    w_ms = 0.0
+                if w_ms > 0.0:
+                    m.phase_wait_res_frames += 1
+                    if w_ms > m.phase_wait_res_ms_max:
+                        m.phase_wait_res_ms_max = w_ms
+        if phase_key != "overall":
+            m.lock_stalls = m.phase_wait_res_frames
+    m.phase_wait_res_ms_max = round(m.phase_wait_res_ms_max, 3)
 
     m.compile_count = _required_counter(shaders, "shaders", ("compile_count",), missing)
     m.compile_ms_total = float(shaders.get("compile_ms_total", 0.0))
@@ -359,17 +410,33 @@ def run_benchmark_case(
                     if hit:
                         res.errors.append(f"GPU/shader error in log: {hit.group(0)!r}")
                 perf = json.loads(perf_json.read_text(encoding="utf-8"))
-                m_ov = extract_eleven_metrics(perf, "overall", log_text)
-                m_gp = extract_eleven_metrics(perf, "gameplay_active", log_text)
-                m_fmv = extract_eleven_metrics(perf, "fmv", log_text)
+                m_ov = extract_eleven_metrics(perf, "overall", log_text, perf_json)
+                m_gp = extract_eleven_metrics(perf, "gameplay_active", log_text, perf_json)
+                m_fmv = extract_eleven_metrics(perf, "fmv", log_text, perf_json)
                 res.metrics_overall = asdict(m_ov)
                 res.metrics_gameplay = asdict(m_gp)
                 res.metrics_fmv = asdict(m_fmv)
                 if m_ov.frames <= 0:
                     res.errors.append("perf.json reports 0 overall frames.")
+                if m_gp.frames <= 0:
+                    res.errors.append("perf.json reports 0 gameplay_active frames.")
                 if strict_post:
                     if m_ov.missing_keys:
                         res.errors.append(f"perf.json is missing zero-gated metrics: {', '.join(m_ov.missing_keys)}.")
+                    if not m_gp.frames_csv_present:
+                        res.errors.append("Missing per-frame telemetry CSV (perf.frames.csv) for gameplay stall check.")
+                    elif m_gp.frames_csv_phase_rows <= 0:
+                        res.errors.append("perf.frames.csv reports 0 gameplay_active rows.")
+                    elif m_gp.phase_wait_res_frames != 0 or m_gp.phase_wait_res_ms_max > 0.0:
+                        res.errors.append(
+                            f"Mid-gameplay resource/lock stalls non-zero "
+                            f"(frames={m_gp.phase_wait_res_frames}, max_wait_res_ms={m_gp.phase_wait_res_ms_max:.3f})."
+                        )
+                    if cache_state == "warm":
+                        if m_ov.compile_count != 0:
+                            res.errors.append(f"Warm shader compile count non-zero ({m_ov.compile_count}).")
+                        if m_ov.pso_create_count != 0:
+                            res.errors.append(f"Warm PSO creation count non-zero ({m_ov.pso_create_count}).")
                     if m_ov.audio_underruns != 0 or m_ov.audio_glitches != 0:
                         res.errors.append(f"Audio underruns/glitches non-zero (underruns={m_ov.audio_underruns}, glitches={m_ov.audio_glitches}).")
                     if m_ov.mid_frame_flushes != 0:
@@ -538,9 +605,9 @@ def run_benchmark_case(
         return res
 
     perf = json.loads(perf_json.read_text(encoding="utf-8"))
-    m_ov = extract_eleven_metrics(perf, "overall", log_text)
-    m_gp = extract_eleven_metrics(perf, "gameplay_active", log_text)
-    m_fmv = extract_eleven_metrics(perf, "fmv", log_text)
+    m_ov = extract_eleven_metrics(perf, "overall", log_text, perf_json)
+    m_gp = extract_eleven_metrics(perf, "gameplay_active", log_text, perf_json)
+    m_fmv = extract_eleven_metrics(perf, "fmv", log_text, perf_json)
     res.metrics_overall = asdict(m_ov)
     res.metrics_gameplay = asdict(m_gp)
     res.metrics_fmv = asdict(m_fmv)
@@ -548,13 +615,27 @@ def run_benchmark_case(
     if m_ov.frames <= 0:
         res.errors.append("perf.json reports 0 overall frames.")
     if m_gp.frames <= 0:
-        res.warnings.append("perf.json reports 0 gameplay_active frames.")
+        res.errors.append("perf.json reports 0 gameplay_active frames.")
     if m_fmv.frames <= 0:
         res.warnings.append("perf.json reports 0 fmv frames.")
 
     if strict_post:
         if m_ov.missing_keys:
             res.errors.append(f"perf.json is missing zero-gated metrics: {', '.join(m_ov.missing_keys)}.")
+        if not m_gp.frames_csv_present:
+            res.errors.append("Missing per-frame telemetry CSV (perf.frames.csv) for gameplay stall check.")
+        elif m_gp.frames_csv_phase_rows <= 0:
+            res.errors.append("perf.frames.csv reports 0 gameplay_active rows.")
+        elif m_gp.phase_wait_res_frames != 0 or m_gp.phase_wait_res_ms_max > 0.0:
+            res.errors.append(
+                f"Mid-gameplay resource/lock stalls non-zero "
+                f"(frames={m_gp.phase_wait_res_frames}, max_wait_res_ms={m_gp.phase_wait_res_ms_max:.3f})."
+            )
+        if cache_state == "warm":
+            if m_ov.compile_count != 0:
+                res.errors.append(f"Warm shader compile count non-zero ({m_ov.compile_count}).")
+            if m_ov.pso_create_count != 0:
+                res.errors.append(f"Warm PSO creation count non-zero ({m_ov.pso_create_count}).")
         if m_ov.audio_underruns != 0 or m_ov.audio_glitches != 0:
             res.errors.append(f"Audio underruns/glitches non-zero (underruns={m_ov.audio_underruns}, glitches={m_ov.audio_glitches}).")
         if m_ov.mid_frame_flushes != 0:
@@ -580,9 +661,13 @@ def verify_60_vs_30_fidelity(run60: BenchmarkRunResult, run30: BenchmarkRunResul
         report["errors"].append(f"30 FPS speed ratio out of [0.97, 1.03]: {r30:.4f}")
 
     # Compare world position at the highest common sim_elapsed_s in --state-log
-    p60 = Path(run60.state_log_path)
-    p30 = Path(run30.state_log_path)
-    if p60.is_file() and p30.is_file():
+    p60 = Path(run60.state_log_path) if run60.state_log_path else Path()
+    p30 = Path(run30.state_log_path) if run30.state_log_path else Path()
+    if not p60.is_file() or not p30.is_file():
+        report["errors"].append(
+            f"Missing state_log.jsonl for 60 vs 30 FPS fidelity check (60={p60.is_file()}, 30={p30.is_file()})."
+        )
+    else:
         def load_first_gp_segment(path: Path) -> list[dict[str, Any]]:
             out = []
             last_sim = -1.0
@@ -601,7 +686,11 @@ def verify_60_vs_30_fidelity(run60: BenchmarkRunResult, run30: BenchmarkRunResul
             return out
 
         g60, g30 = load_first_gp_segment(p60), load_first_gp_segment(p30)
-        if g60 and g30:
+        if not g60 or not g30:
+            report["errors"].append(
+                f"state_log.jsonl has 0 gameplay_active player records (60={len(g60)}, 30={len(g30)})."
+            )
+        else:
             target_sim = min(float(g60[-1].get("sim_elapsed_s", 0.0)), float(g30[-1].get("sim_elapsed_s", 0.0)))
             dists: list[float] = []
             yaw_diffs: list[float] = []
@@ -876,6 +965,100 @@ def _self_test_m4_logic(repo_root: Path) -> None:
     )
     assert "| Avg FPS |" in md
     assert parse_list_gpus_output("[0] NVIDIA GeForce RTX 3090 (VID=0x10DE DID=0x2204 UMA=false)\n[1] AMD Radeon(TM) Graphics (VID=0x1002 DID=0x13C0 UMA=true)")
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        missing_60 = BenchmarkRunResult(
+            name="60", platform="win64", cache_state="warm", fps_cap=60,
+            metrics_gameplay={"g_elapsed_to_wall_ratio": 1.0}, state_log_path=str(td_path / "missing60.jsonl"),
+        )
+        missing_30 = BenchmarkRunResult(
+            name="30", platform="win64", cache_state="warm", fps_cap=30,
+            metrics_gameplay={"g_elapsed_to_wall_ratio": 1.0}, state_log_path=str(td_path / "missing30.jsonl"),
+        )
+        rep_missing = verify_60_vs_30_fidelity(missing_60, missing_30)
+        assert not rep_missing["passed"] and any("Missing state_log.jsonl" in e for e in rep_missing["errors"]), rep_missing
+
+        s60_path = td_path / "s60.jsonl"
+        s30_path = td_path / "s30.jsonl"
+        s60_path.write_text('{"phase":"fmv","sim_elapsed_s":1.0}\n', encoding="utf-8", newline="\n")
+        s30_path.write_text('{"phase":"fmv","sim_elapsed_s":1.0}\n', encoding="utf-8", newline="\n")
+        missing_60.state_log_path = str(s60_path)
+        missing_30.state_log_path = str(s30_path)
+        rep_empty = verify_60_vs_30_fidelity(missing_60, missing_30)
+        assert not rep_empty["passed"] and any("0 gameplay_active" in e for e in rep_empty["errors"]), rep_empty
+
+        rec_line = '{"phase":"gameplay_active","sim_elapsed_s":2.0,"player_x":1.0,"player_y":2.0,"player_z":3.0,"cam_yaw":0.5,"health":100,"psi":100,"ammo_clip":12}\n'
+        s60_path.write_text(rec_line, encoding="utf-8", newline="\n")
+        s30_path.write_text(rec_line, encoding="utf-8", newline="\n")
+        rep_ok = verify_60_vs_30_fidelity(missing_60, missing_30)
+        assert rep_ok["passed"], rep_ok
+
+        fake_exe = td_path / "fake_exe"
+        fake_exe.write_bytes(b"x")
+        os.utime(fake_exe, (1000.0, 1000.0))
+
+        # 1. Level-teardown render wait in loading_transition (stalls.lock_stalls == 1) with 0 gameplay waits -> PASS
+        teardown_dir = td_path / "resume_teardown_ok"
+        teardown_dir.mkdir()
+        teardown_perf = json.loads(json.dumps(sample_perf))
+        teardown_perf["stalls"]["lock_stalls"] = 1
+        teardown_perf["stalls"]["render_waits_total"] = 1
+        (teardown_dir / "perf.json").write_text(json.dumps(teardown_perf), encoding="utf-8", newline="\n")
+        (teardown_dir / "perf.frames.csv").write_text(
+            "frame,phase,wait_res_ms\n1,loading_transition,0.486\n2,gameplay_active,0.000\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (teardown_dir / "psiops.log").write_text("Exit (0)\n", encoding="utf-8", newline="\n")
+        (teardown_dir / "state_log.jsonl").write_text(rec_line, encoding="utf-8", newline="\n")
+        for f_name in ("perf.json", "perf.frames.csv", "psiops.log", "state_log.jsonl"):
+            os.utime(teardown_dir / f_name, (2000.0, 2000.0))
+        r_teardown_ok = run_benchmark_case(
+            name="warm_teardown_ok", platform="win64", cache_state="warm",
+            exe_path=fake_exe, iso_path=td_path / "none.iso", repo_root=repo_root,
+            run_dir=teardown_dir, workload_kind="rec", workload_path=td_path / "none.rec",
+            fps_cap=60, gpu_index=None, present_mode=None,
+            extra_cli=[], extra_env={}, timeout_s=5, wsl_distro="",
+            strict_post=True, dry_run=False, resume=True,
+        )
+        assert r_teardown_ok.passed and r_teardown_ok.metrics_gameplay["lock_stalls"] == 0, r_teardown_ok
+
+        # 2. Mid-gameplay resource stall (wait_res_ms > 0 on gameplay_active) + warm shader/PSO creates -> FAIL
+        run_dir = td_path / "resume_bad"
+        run_dir.mkdir()
+        bad_perf = json.loads(json.dumps(sample_perf))
+        bad_perf["phases"]["gameplay_active"]["frames"] = 0
+        bad_perf["shaders"]["compile_count"] = 1
+        bad_perf["shaders"]["pso_create_count"] = 2
+        (run_dir / "perf.json").write_text(json.dumps(bad_perf), encoding="utf-8", newline="\n")
+        (run_dir / "perf.frames.csv").write_text(
+            "frame,phase,wait_res_ms\n1,gameplay_active,0.250\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (run_dir / "psiops.log").write_text("Exit (0)\n", encoding="utf-8", newline="\n")
+        (run_dir / "state_log.jsonl").write_text(rec_line, encoding="utf-8", newline="\n")
+        for f_name in ("perf.json", "perf.frames.csv", "psiops.log", "state_log.jsonl"):
+            os.utime(run_dir / f_name, (2000.0, 2000.0))
+        r_bad = run_benchmark_case(
+            name="warm_bad", platform="win64", cache_state="warm",
+            exe_path=fake_exe, iso_path=td_path / "none.iso", repo_root=repo_root,
+            run_dir=run_dir, workload_kind="rec", workload_path=td_path / "none.rec",
+            fps_cap=60, gpu_index=None, present_mode=None,
+            extra_cli=[], extra_env={}, timeout_s=5, wsl_distro="",
+            strict_post=True, dry_run=False, resume=True,
+        )
+        assert not r_bad.passed, r_bad
+        for needle in (
+            "0 gameplay_active frames",
+            "Mid-gameplay resource/lock stalls non-zero",
+            "Warm shader compile count",
+            "Warm PSO creation count",
+        ):
+            assert any(needle in e for e in r_bad.errors), (needle, r_bad.errors)
 
 
 def main() -> int:

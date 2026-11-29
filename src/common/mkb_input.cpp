@@ -41,7 +41,10 @@
 
 #include "app/app.h"
 #include "common/ui_aspect.h"
+#include "common/ui_common.h"
 #include "core/log.h"
+#include "ui_kit/kit_fonts.h"
+#include "ui_kit/kit_widgets.h"
 
 namespace mkb {
 
@@ -320,7 +323,7 @@ struct MkbState {
     int rebind_slot = -1;
     uint64_t rebind_arm_frame = 0;
     int rebind_arm_ui_frame = 0;      // ImGui frame the capture was armed on (launcher has no present frames)
-    bool rebind_committed = false;    // set when the window-message path stores a binding; panel marks dirty
+    std::atomic<bool> rebind_committed{false};  // set when the window-message path stores a binding; consumed once for host save
 
     // Per-frame telemetry latched for --state-log
     int32_t frame_mouse_dx = 0;
@@ -402,6 +405,8 @@ void SyncImGuiMouseFlags(bool overlay_open, bool force = false) {
         } else {
             const bool was_enabled = (io.ConfigFlags & ImGuiConfigFlags_NoMouse) == 0;
             io.ConfigFlags |= (ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse);
+            ui_common::ReleaseGamepadNavKeys(io);
+            io.ClearInputKeys();
             if (was_enabled) {
                 io.ClearInputMouse();
             }
@@ -1415,7 +1420,7 @@ bool OnWindowMessage(void* window_handle, uint32_t msg, uintptr_t wp, intptr_t l
         if (k == KeyCode::MouseLeft && input_rec::CurrentPresentFrame() <= st.rebind_arm_frame) return false;
         if (k != KeyCode::Escape) {
             st.cfg.bindings[st.rebind_action][st.rebind_slot] = k;
-            st.rebind_committed = true;
+            st.rebind_committed.store(true, std::memory_order_release);
         }
         st.rebind_action = -1;
         st.rebind_slot = -1;
@@ -2623,6 +2628,13 @@ void CancelRebind() {
     st.rebind_action = -1;
     st.rebind_slot = -1;
 }
+bool ConsumePendingHostSaveRequest() {
+    MkbState& st = St();
+    if (!st.rebind_committed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    return st.rebind_committed.exchange(false, std::memory_order_acq_rel);
+}
 bool IsAutotestActive() { return St().autotest_active.load(std::memory_order_relaxed); }
 void SetActionMapCallback(ActionMapCallback cb) { St().action_cb.store(cb, std::memory_order_release); }
 
@@ -2726,7 +2738,15 @@ static KeyCode PollImGuiRebindInput() {
     for (const KeyMap& m : kKeys) {
         if (ImGui::IsKeyPressed(m.key, false)) return m.code;
     }
-    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) return KeyCode::MouseLeft;
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        // Ignore clicks on outer window chrome (title-bar Close/Play/Search, tab strip, status bar, scrollbars):
+        // only a click inside the active Controls content pane binds LMB.
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
+            ImGui::IsMouseHoveringRect(dl->GetClipRectMin(), dl->GetClipRectMax(), false)) {
+            return KeyCode::MouseLeft;
+        }
+    }
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) return KeyCode::MouseRight;
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) return KeyCode::MouseMiddle;
     if (ImGui::IsMouseClicked(3)) return KeyCode::Mouse4;
@@ -2737,14 +2757,115 @@ static KeyCode PollImGuiRebindInput() {
     return KeyCode::None;
 }
 
+// ---- Controls settings panel (launcher kit) -------------------------------------------------------------
+
+namespace {
+
+namespace uk = ui_kit;
+
+// Search table and row labels, in drawing order. Row helpers take these entries directly.
+enum ControlsRow : int {
+    kRowInputMode,
+    kRowSensitivity,
+    kRowMouseInvertY,
+    kRowRawAim,
+    kRowSmoothing,
+    kRowRumble,
+    kRowTestRumble,
+    kRowDeadzoneLeft,
+    kRowDeadzoneRight,
+    kRowTouchpadBack,
+    kRowBindings,
+    kControlsRowCount
+};
+
+const uk::SettingMeta kControlsRows[kControlsRowCount] = {
+    {"controls.input_mode", "Input mode", "Auto switches instantly to the device you used last.",
+     "input device mouse keyboard controller gamepad auto hot switch", false},
+    {"controls.mouse_sensitivity", "Mouse sensitivity", "Shows the distance for a full turn at 800 DPI.",
+     "mouse sensitivity speed aim cm 360 dpi", false},
+    {"controls.mouse_invert_y", "Invert mouse Y", "Separate from the controller's invert option.",
+     "mouse invert y pitch", false},
+    {"controls.mouse_raw_aim", "Raw 1:1 aim", "Skips the game's sticky-aim slowdown for the mouse.",
+     "raw aim mouse sticky aim assist slowdown", false},
+    {"controls.mouse_smoothing", "Mouse smoothing", "Blends each mouse movement with the previous frame's.",
+     "mouse smoothing filter", false},
+    {"controls.rumble_strength", "Rumble strength", "Scales controller vibration.",
+     "rumble vibration force feedback strength controller", false},
+    {"controls.test_rumble", "Test rumble", "Plays a short pulse on the first controller.",
+     "rumble vibration test controller", false},
+    {"controls.deadzone_left", "Left stick deadzone", "Stick travel ignored around the center.",
+     "deadzone dead zone left stick drift controller", true},
+    {"controls.deadzone_right", "Right stick deadzone", "Stick travel ignored around the center.",
+     "deadzone dead zone right stick drift controller", true},
+    {"controls.touchpad_back", "DualSense touchpad as Back", "Pressing the touchpad sends the Back button.",
+     "dualsense ps5 playstation touchpad back select", true},
+    {"controls.bindings", "Key bindings", "Two keys or mouse buttons per action.",
+     "bindings rebind keybind keyboard mouse keys reset default", false},
+};
+
+const char* const kInputModeLabels[3] = {"Auto", "Mouse & keyboard", "Controller"};
+// Compact density (in-game overlay) puts the segments in the control column, where "Mouse & keyboard" does not
+// fit a third of it; the short form keeps all three labels whole.
+const char* const kInputModeLabelsCompact[3] = {"Auto", "Mouse & KB", "Controller"};
+
+float KitDp(float v) { return uk::T().dp(v); }
+
+float KitTextWidth(ImFont* f, const char* text) { return f->CalcTextSizeA(f->FontSize, FLT_MAX, 0.0f, text).x; }
+
+// Column header caption of the bindings table, optionally centred in its cell.
+void BindingHeaderCell(const char* text, bool centered) {
+    ImFont* f = uk::FontCaptionStrong();
+    if (centered) {
+        const float off = std::floor((ImGui::GetContentRegionAvail().x - KitTextWidth(f, text)) * 0.5f);
+        if (off > 0.0f) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + off);
+    }
+    ImGui::PushFont(f);
+    ImGui::PushStyleColor(ImGuiCol_Text, uk::T().text_secondary);
+    ImGui::TextUnformatted(text);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+}
+
+// One binding cell: a full-width kit button showing the bound key as a key cap, "Not set" when empty, or
+// the accent "Press a key" prompt while this cell is armed. The id stays the same in every state, so
+// keyboard / gamepad focus stays on the cell while it is armed. Returns true when the button was pressed.
+bool BindingCell(const char* id, const char* token, bool armed, float height) {
+    const float w = std::max(1.0f, std::floor(ImGui::GetContentRegionAvail().x));
+    char label[64];
+    if (armed) {
+        // The table is disabled (dimmed) while a capture is pending; the armed cell keeps full opacity.
+        const float dis = std::max(0.01f, ImGui::GetStyle().DisabledAlpha);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, std::min(1.0f, ImGui::GetStyle().Alpha / dis));
+        std::snprintf(label, sizeof(label), "Press a key###%s", id);
+        const bool pressed = uk::Button(label, uk::ButtonKind::Primary, ImVec2(w, height));
+        ImGui::PopStyleVar();
+        return pressed;
+    }
+    const bool bound = token && token[0];
+    std::snprintf(label, sizeof(label), "%s###%s", bound ? "" : "Not set", id);
+    const bool pressed = uk::Button(label, uk::ButtonKind::Subtle, ImVec2(w, height));
+    if (bound) {
+        // Key cap centred on the button (same metrics as ui_kit::KeyCap: 18 dp tall, 6 dp padding, 20 dp min).
+        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        const float cap_w = std::max(KitDp(20), KitTextWidth(uk::FontCaptionStrong(), token) + 2.0f * KitDp(6));
+        const float cap_h = KitDp(18);
+        ImGui::SetCursorScreenPos(ImVec2(std::round(a.x + (b.x - a.x - cap_w) * 0.5f),
+                                         std::round(a.y + (b.y - a.y - cap_h) * 0.5f)));
+        uk::KeyCap(token);
+    }
+    return pressed;
+}
+
+}  // namespace
+
 void DrawControlsSettingsPanel(bool auto_save, bool* out_dirty) {
     MkbState& st = St();
     std::unique_lock<std::mutex> lk(st.lock);
     bool dirty = false;
 
     // A binding stored by the window-message capture path still has to be saved.
-    if (st.rebind_committed) {
-        st.rebind_committed = false;
+    if (st.rebind_committed.exchange(false, std::memory_order_acq_rel)) {
         dirty = true;
     }
     if (st.rebind_action >= 0 && ImGui::GetFrameCount() > st.rebind_arm_ui_frame) {
@@ -2759,108 +2880,188 @@ void DrawControlsSettingsPanel(bool auto_save, bool* out_dirty) {
         }
     }
 
-    const char* modes[] = {"Auto (Instant Hot-Switch)", "Mouse & Keyboard", "Controller"};
-    int mode_idx = std::clamp(int(st.cfg.input_mode), 0, 2);
-    if (ImGui::Combo("Input Mode", &mode_idx, modes, 3)) {
-        st.cfg.input_mode = InputMode(mode_idx);
-        if (st.cfg.input_mode == InputMode::Mkb) st.active_device.store(ActiveDevice::Mkb, std::memory_order_relaxed);
-        else if (st.cfg.input_mode == InputMode::Controller) {
-            st.active_device.store(ActiveDevice::Controller, std::memory_order_relaxed);
+    const bool rebind_dis = (st.rebind_action >= 0);
+    ImGui::BeginDisabled(rebind_dis);
+
+    if (uk::BeginCard("##controls_input", "Input device")) {
+        int mode_idx = std::clamp(int(st.cfg.input_mode), 0, 2);
+        const bool compact = uk::T().density == uk::Density::Compact;
+        if (uk::SegmentedRow(kControlsRows[kRowInputMode], &mode_idx,
+                             compact ? kInputModeLabelsCompact : kInputModeLabels, 3)) {
+            st.cfg.input_mode = InputMode(mode_idx);
+            if (st.cfg.input_mode == InputMode::Mkb) st.active_device.store(ActiveDevice::Mkb, std::memory_order_relaxed);
+            else if (st.cfg.input_mode == InputMode::Controller) {
+                st.active_device.store(ActiveDevice::Controller, std::memory_order_relaxed);
+                st.rebind_action = -1;
+                st.rebind_slot = -1;
+            }
+            dirty = true;
+        }
+        uk::EndCard();
+    }
+
+    if (uk::BeginCard("##controls_mouse", "Mouse")) {
+        // The row description carries the live turn distance (the search table keeps a static one).
+        char sens_desc[96];
+        std::snprintf(sens_desc, sizeof(sens_desc), "%.1f cm for a full turn at 800 DPI.",
+                      double(CmPer360At800Dpi(st.cfg.mouse_sensitivity)));
+        uk::SettingMeta sens_row = kControlsRows[kRowSensitivity];
+        sens_row.description = sens_desc;
+        if (uk::SliderFloatRow(sens_row, &st.cfg.mouse_sensitivity, 0.10f, 5.00f, "%.2f")) dirty = true;
+
+        if (uk::ToggleRow(kControlsRows[kRowMouseInvertY], &st.cfg.mouse_invert_y)) dirty = true;
+        if (uk::ToggleRow(kControlsRows[kRowRawAim], &st.cfg.mouse_raw_aim)) dirty = true;
+        if (uk::ToggleRow(kControlsRows[kRowSmoothing], &st.cfg.mouse_smoothing)) dirty = true;
+        uk::EndCard();
+    }
+
+    if (uk::BeginCard("##controls_pad", "Controller")) {
+        int rumble = int(st.cfg.rumble_strength);
+        if (uk::SliderIntRow(kControlsRows[kRowRumble], &rumble, 0, 100, "%d%%")) {
+            st.cfg.rumble_strength = uint32_t(std::clamp(rumble, 0, 100));
+            input::SetRumbleStrength(st.cfg.rumble_strength);
+            dirty = true;
+        }
+        uk::BeginSettingRow(kControlsRows[kRowTestRumble]);
+        if (uk::Button("Test##rumble")) {
+            input::TestRumblePulse(0, 0xA000u, 0x8000u, 250u);
+        }
+        uk::EndSettingRow();
+
+        if (uk::BeginAdvanced("##controls_pad_adv", "Advanced (3)")) {
+            int dz_l = int(st.cfg.controller_deadzone_left);
+            int dz_r = int(st.cfg.controller_deadzone_right);
+            if (uk::SliderIntRow(kControlsRows[kRowDeadzoneLeft], &dz_l, 0, 40, "%d%%")) {
+                st.cfg.controller_deadzone_left = uint32_t(std::clamp(dz_l, 0, 40));
+                input::SetDeadzones(st.cfg.controller_deadzone_left, st.cfg.controller_deadzone_right);
+                dirty = true;
+            }
+            if (uk::SliderIntRow(kControlsRows[kRowDeadzoneRight], &dz_r, 0, 40, "%d%%")) {
+                st.cfg.controller_deadzone_right = uint32_t(std::clamp(dz_r, 0, 40));
+                input::SetDeadzones(st.cfg.controller_deadzone_left, st.cfg.controller_deadzone_right);
+                dirty = true;
+            }
+            if (uk::ToggleRow(kControlsRows[kRowTouchpadBack], &st.cfg.dualsense_touchpad_back)) {
+                input::SetTouchpadAsBack(st.cfg.dualsense_touchpad_back);
+                dirty = true;
+            }
+            uk::EndAdvanced();
+        }
+        uk::EndCard();
+    }
+
+    ImGui::EndDisabled();
+
+    // The bindings table is free content inside the card; its width is the card's inner width, measured
+    // from the indent the card applies (the kit does not expose its padding).
+    const float card_x = ImGui::GetCursorScreenPos().x;
+    const float card_avail = ImGui::GetContentRegionAvail().x;
+    if (uk::BeginCard("##controls_bindings", "Bindings")) {
+        const float pad_x = std::max(0.0f, ImGui::GetCursorScreenPos().x - card_x);
+        ImGui::BeginDisabled(rebind_dis);
+        uk::BeginSettingRow(kControlsRows[kRowBindings]);
+        if (uk::Button("Reset defaults##bindings", uk::ButtonKind::Secondary, ImVec2(0, 0), uk::Icon::Refresh) &&
+            !rebind_dis) {
+            ResetDefaultBindings(st.cfg);
             st.rebind_action = -1;
             st.rebind_slot = -1;
+            dirty = true;
         }
-        dirty = true;
-    }
-
-    if (ImGui::SliderFloat("Mouse Sensitivity", &st.cfg.mouse_sensitivity, 0.10f, 5.00f, "%.2f")) dirty = true;
-    ImGui::SameLine();
-    ImGui::TextDisabled("(%.1f cm/360 @ 800 DPI)", CmPer360At800Dpi(st.cfg.mouse_sensitivity));
-
-    if (ImGui::Checkbox("PC Mouse Invert Y (Decoupled from Gamepad)", &st.cfg.mouse_invert_y)) dirty = true;
-    if (ImGui::Checkbox("Raw 1:1 Aim (Bypass Sticky-Aim Slowdown)", &st.cfg.mouse_raw_aim)) dirty = true;
-    if (ImGui::Checkbox("Mouse Smoothing", &st.cfg.mouse_smoothing)) dirty = true;
-
-    int rumble = int(st.cfg.rumble_strength);
-    if (ImGui::SliderInt("Rumble Strength (%)", &rumble, 0, 100)) {
-        st.cfg.rumble_strength = uint32_t(std::clamp(rumble, 0, 100));
-        input::SetRumbleStrength(st.cfg.rumble_strength);
-        dirty = true;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Test Rumble")) {
-        input::TestRumblePulse(0, 0xA000u, 0x8000u, 250u);
-    }
-
-    int dz_l = int(st.cfg.controller_deadzone_left);
-    int dz_r = int(st.cfg.controller_deadzone_right);
-    if (ImGui::SliderInt("Left Stick Deadzone (%)", &dz_l, 0, 40)) {
-        st.cfg.controller_deadzone_left = uint32_t(std::clamp(dz_l, 0, 40));
-        input::SetDeadzones(st.cfg.controller_deadzone_left, st.cfg.controller_deadzone_right);
-        dirty = true;
-    }
-    if (ImGui::SliderInt("Right Stick Deadzone (%)", &dz_r, 0, 40)) {
-        st.cfg.controller_deadzone_right = uint32_t(std::clamp(dz_r, 0, 40));
-        input::SetDeadzones(st.cfg.controller_deadzone_left, st.cfg.controller_deadzone_right);
-        dirty = true;
-    }
-    if (ImGui::Checkbox("DualSense Touchpad -> Back", &st.cfg.dualsense_touchpad_back)) {
-        input::SetTouchpadAsBack(st.cfg.dualsense_touchpad_back);
-        dirty = true;
-    }
-
-    ImGui::Separator();
-    if (ImGui::Button("Reset Default Bindings")) {
-        ResetDefaultBindings(st.cfg);
-        st.rebind_action = -1;
-        st.rebind_slot = -1;
-        dirty = true;
-    }
-
-    if (ImGui::BeginTable("ControlsBindings", 4,
-                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 2.0f);
-        ImGui::TableSetupColumn("Primary", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-        ImGui::TableSetupColumn("Secondary", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-        ImGui::TableSetupColumn("Clear", ImGuiTableColumnFlags_WidthFixed, 64.0f);
-        ImGui::TableHeadersRow();
+        uk::EndSettingRow();
+        ImGui::EndDisabled();
 
         // While a capture is pending the table is modal: keyboard-nav Space/Enter or a click must bind the
         // pending slot, not re-arm/clear another button on the same frame.
         const bool capturing = (st.rebind_action >= 0);
-        ImGui::BeginDisabled(capturing);
-        for (int i = 0; i < int(Action::Count); ++i) {
-            ImGui::TableNextRow();
-            ImGui::PushID(i);
-            ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(kActionTable[i].label);
-
-            for (int slot = 0; slot < 2; ++slot) {
-                ImGui::TableSetColumnIndex(1 + slot);
-                bool waiting = (st.rebind_action == i && st.rebind_slot == slot);
-                const char* tok = KeyCodeToToken(st.cfg.bindings[i][slot]);
-                std::string btn_label = waiting ? "Press key... (Esc / B cancels)" : (tok[0] ? tok : "---");
-                btn_label += slot == 0 ? "##p" : "##s";
-                if (ImGui::Button(btn_label.c_str(), ImVec2(-1.0f, 0.0f)) && !capturing) {
-                    st.rebind_action = i;
-                    st.rebind_slot = slot;
-                    st.rebind_arm_frame = input_rec::CurrentPresentFrame();
-                    st.rebind_arm_ui_frame = ImGui::GetFrameCount();
-                }
-            }
-            ImGui::TableSetColumnIndex(3);
-            if (ImGui::Button("Clear##c", ImVec2(-1.0f, 0.0f)) && !capturing) {
-                st.cfg.bindings[i][0] = KeyCode::None;
-                st.cfg.bindings[i][1] = KeyCode::None;
-                if (st.rebind_action == i) {
-                    st.rebind_action = -1;
-                    st.rebind_slot = -1;
-                }
-                dirty = true;
-            }
-            ImGui::PopID();
+        if (capturing) {
+            char prompt[160];
+            std::snprintf(prompt, sizeof(prompt), "Press a key or mouse button for %s. Esc or B cancels.",
+                          kActionTable[st.rebind_action].label);
+            uk::StatusText(uk::Severity::Info, prompt);
+        } else {
+            uk::StatusText(uk::Severity::Neutral, "Select a binding, then press the new key or mouse button.");
         }
-        ImGui::EndDisabled();
-        ImGui::EndTable();
+        uk::Spacer(2);
+
+        ImFont* fs = uk::FontStrong();
+        const float bind_w = std::round(std::max(KitDp(136), KitTextWidth(fs, "Press a key") + KitDp(32)));
+        const float clear_w = std::round(std::max(KitDp(64), KitTextWidth(fs, "Clear") + KitDp(28)));
+        const float cell_h = KitDp(uk::T().control_height - 4.0f);
+        const float table_w = std::max(1.0f, std::floor(card_avail - 2.0f * pad_x));
+
+        // Row separators are drawn as filled rects after the table instead of with ImGuiTableFlags_BordersInnerH:
+        // SDL's software renderer drops one triangle of Dear ImGui's texture-based anti-aliased line quads, so
+        // the first sixth of every border line went missing there (the "dark boxes" in the Action column).
+        float row_top[size_t(Action::Count)] = {};
+        const float table_x0 = ImGui::GetCursorScreenPos().x;
+        bool table_drawn = false;
+        uk::PushTableStyle();
+        if (ImGui::BeginTable("##bindings", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_NoSavedSettings,
+                              ImVec2(table_w, 0.0f))) {
+            table_drawn = true;
+            ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Primary", ImGuiTableColumnFlags_WidthFixed, bind_w);
+            ImGui::TableSetupColumn("Secondary", ImGuiTableColumnFlags_WidthFixed, bind_w);
+            ImGui::TableSetupColumn("##clear", ImGuiTableColumnFlags_WidthFixed, clear_w);
+
+            ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
+            ImGui::TableSetColumnIndex(0);
+            BindingHeaderCell("Action", false);
+            ImGui::TableSetColumnIndex(1);
+            BindingHeaderCell("Primary", true);
+            ImGui::TableSetColumnIndex(2);
+            BindingHeaderCell("Secondary", true);
+
+            ImFont* fb = uk::FontBody();
+            ImGui::BeginDisabled(capturing);
+            for (int i = 0; i < int(Action::Count); ++i) {
+                ImGui::TableNextRow();
+                ImGui::PushID(i);
+                ImGui::TableSetColumnIndex(0);
+                row_top[size_t(i)] = ImGui::GetCursorScreenPos().y - ImGui::GetStyle().CellPadding.y;
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
+                                     std::max(0.0f, std::floor((cell_h - fb->FontSize) * 0.5f)));
+                uk::TextBody(kActionTable[i].label);
+
+                for (int slot = 0; slot < 2; ++slot) {
+                    ImGui::TableSetColumnIndex(1 + slot);
+                    const bool waiting = (st.rebind_action == i && st.rebind_slot == slot);
+                    if (BindingCell(slot == 0 ? "p" : "s", KeyCodeToToken(st.cfg.bindings[i][slot]), waiting,
+                                    cell_h) &&
+                        !capturing) {
+                        st.rebind_action = i;
+                        st.rebind_slot = slot;
+                        st.rebind_arm_frame = input_rec::CurrentPresentFrame();
+                        st.rebind_arm_ui_frame = ImGui::GetFrameCount();
+                    }
+                }
+                ImGui::TableSetColumnIndex(3);
+                const float clear_cell_w = std::max(1.0f, std::floor(ImGui::GetContentRegionAvail().x));
+                if (uk::Button("Clear##c", uk::ButtonKind::Subtle, ImVec2(clear_cell_w, cell_h)) && !capturing) {
+                    st.cfg.bindings[i][0] = KeyCode::None;
+                    st.cfg.bindings[i][1] = KeyCode::None;
+                    if (st.rebind_action == i) {
+                        st.rebind_action = -1;
+                        st.rebind_slot = -1;
+                    }
+                    dirty = true;
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndDisabled();
+            ImGui::EndTable();
+        }
+        uk::PopTableStyle();
+        if (table_drawn) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const ImU32 line_col = ImGui::GetColorU32(uk::T().divider);
+            const float line_h = std::max(1.0f, KitDp(uk::T().border_width));
+            for (const float y : row_top) {
+                const float ly = std::round(y);
+                dl->AddRectFilled(ImVec2(table_x0, ly), ImVec2(table_x0 + table_w, ly + line_h), line_col);
+            }
+        }
+        uk::EndCard();
     }
 
     if (dirty) {
@@ -2889,6 +3090,11 @@ void DrawOverlayUi(double fps) {
     if (!open) {
         SetOverlayOpen(false);
     }
+}
+
+const ui_kit::SettingMeta* ControlsPanelSettings(int* count) {
+    if (count) *count = kControlsRowCount;
+    return kControlsRows;
 }
 
 }  // namespace mkb

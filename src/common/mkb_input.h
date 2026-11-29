@@ -15,6 +15,10 @@
 #include "core/input.h"
 #include "core/perf.h"
 
+namespace ui_kit {
+struct SettingMeta;
+}  // namespace ui_kit
+
 namespace mkb {
 
 enum class InputMode : uint8_t {
@@ -189,11 +193,16 @@ void SetActionMapCallback(ActionMapCallback cb);
 
 // Controls UI helper (4-column Click-to-Rebind table + sliders), embeddable in Launcher and F1 Overlay.
 void DrawControlsSettingsPanel(bool auto_save = true, bool* out_dirty = nullptr);
+// Searchable setting table for the launcher (see ui_common.h); null with a count of 0 until this panel
+// draws launcher-kit rows.
+const ui_kit::SettingMeta* ControlsPanelSettings(int* count);
 
 // Click-to-rebind lifecycle: a pending "Press key..." capture is cancelled whenever the Controls panel stops
 // being shown (tab switch, overlay close, launcher exit) so it can never swallow a later gameplay key.
 // Must not be called from inside DrawControlsSettingsPanel.
 bool IsRebinding();
 void CancelRebind();
+// Consumes a pending host settings.toml save request produced by an async OS window-message rebind.
+bool ConsumePendingHostSaveRequest();
 
 }  // namespace mkb
