@@ -103,6 +103,8 @@ uk::FontSet g_fonts;
 bool g_fonts_loaded = false;
 
 struct KitFrameState {
+    bool tier_resolved = false;
+    uk::RenderTier tier = uk::RenderTier::Gpu;
     bool theme_valid = false;
     ImU32 accent = 0;
     bool reduced = false;
@@ -118,29 +120,65 @@ KitFrameState& Kit() {
     return k;
 }
 
+bool IsSoftwareAdapterName(std::string_view name) {
+    if (name.empty()) return false;
+    std::string low;
+    low.reserve(name.size());
+    for (unsigned char c : name) {
+        low.push_back(char(std::tolower(c)));
+    }
+    static constexpr std::string_view kTokens[] = {
+        "llvmpipe", "lavapipe", "softpipe", "swiftshader", "software", "microsoft basic render", "warp",
+    };
+    for (std::string_view tok : kTokens) {
+        if (low.find(tok) != std::string::npos) return true;
+    }
+    return false;
+}
+
 bool AutomationActive() {
     return g_suppress_warmup_toast.load(std::memory_order_relaxed) || app::IsReplayOrAutotestActive() ||
            input::AutotestActive() || mkb::IsAutotestActive() || input_rec::IsReplayActive() ||
            input_rec::IsRecordActive();
 }
 
-// Once per Draw: theme (rebuilt only when the accent or reduced-motion preference changes), ImGui style, fonts
-// and the motion clock. Captures, autotests, replays and recordings run the clock Settled so every frame of a
-// capture is identical.
+// Once per Draw: theme (rebuilt only when the accent, reduced-motion preference or render tier changes), ImGui
+// style, fonts and the motion clock. Software rasterizers (llvmpipe/lavapipe/WARP) switch to RenderTier::Software
+// so the overlay skips multi-layer soft shadows, translucent glass blending and anti-aliased convex fans.
+// Captures, autotests, replays and recordings run the clock Settled so every frame of a capture is identical.
 void BeginKitFrame() {
     KitFrameState& k = Kit();
+    if (!k.tier_resolved) {
+        const gpu::GpuCaps caps = gpu::GetGpuCaps();
+        if (!caps.adapter_name.empty()) {
+            k.tier = IsSoftwareAdapterName(caps.adapter_name) ? uk::RenderTier::Software : uk::RenderTier::Gpu;
+            k.tier_resolved = true;
+            if (k.tier == uk::RenderTier::Software) {
+                LOGR("overlay: software rasterizer detected (%s) -> using RenderTier::Software",
+                     caps.adapter_name.c_str());
+            }
+        }
+    }
+    const uk::RenderTier tier = k.tier;
     const launcher_prefs::Prefs& prefs = launcher_prefs::Get();
     const ImU32 accent = prefs.accent.empty() ? 0u : uk::AccentFromId(prefs.accent.c_str(), 0u);
     const bool reduced = prefs.reduced_motion;
-    if (!k.theme_valid || accent != k.accent || reduced != k.reduced) {
-        k.theme = uk::BuildTheme(launcher_pages::Brand(accent), 1.0f, uk::RenderTier::Gpu, uk::Density::Compact,
-                                 reduced);
+    if (!k.theme_valid || accent != k.accent || reduced != k.reduced || tier != k.theme.tier) {
+        k.theme = uk::BuildTheme(launcher_pages::Brand(accent), 1.0f, tier, uk::Density::Compact, reduced);
         k.accent = accent;
         k.reduced = reduced;
         k.theme_valid = true;
     }
     uk::SetTheme(&k.theme);
-    uk::ApplyToImGuiStyle(k.theme, ImGui::GetStyle());
+    ImGuiStyle& style = ImGui::GetStyle();
+    uk::ApplyToImGuiStyle(k.theme, style);
+    if (tier == uk::RenderTier::Software) {
+        style.AntiAliasedFill = false;
+        style.AntiAliasedLines = false;
+        if (ImDrawList* bdl = ImGui::GetBackgroundDrawList()) {
+            bdl->Flags &= ~(ImDrawListFlags_AntiAliasedFill | ImDrawListFlags_AntiAliasedLines);
+        }
+    }
     uk::SetFonts(g_fonts_loaded ? &g_fonts : nullptr);
 
     const uk::motion::Clock clock = AutomationActive() ? uk::motion::Clock::Settled : k.base_clock;
@@ -169,6 +207,13 @@ ImVec2 TextSizeA(ImFont* f, const char* text) { return f->CalcTextSizeA(f->FontS
 // Glass panel with a hairline border; `tint` (optional) is a semantic wash over the glass.
 void HudPane(ImDrawList* dl, ImVec2 a, ImVec2 b, float alpha, const uk::Tone* tint) {
     const uk::Theme& t = uk::T();
+    if (t.tier == uk::RenderTier::Software) {
+        const ImU32 base = t.glass_strong | IM_COL32_A_MASK;
+        const ImU32 fill = tint ? uk::Mix(base, tint->bg | IM_COL32_A_MASK, 0.25f) : base;
+        const ImU32 line = (tint ? tint->border : t.border_strong) | IM_COL32_A_MASK;
+        uk::draw::Panel(dl, a, b, 0.0f, fill, line, base);
+        return;
+    }
     const float r = Dp(t.radius_md);
     uk::draw::Panel(dl, a, b, r, uk::MulAlpha(t.glass_strong, alpha), 0);
     if (tint) {
@@ -187,7 +232,8 @@ void HudKeyCap(ImDrawList* dl, ImVec2 p, const char* text, float alpha) {
     const uk::Theme& t = uk::T();
     ImFont* f = uk::FontCaptionStrong();
     const float w = HudKeyCapWidth(text), h = Dp(18);
-    uk::draw::Panel(dl, p, ImVec2(p.x + w, p.y + h), h * 0.5f, uk::MulAlpha(t.raised, alpha),
+    const float r = (t.tier == uk::RenderTier::Software) ? 0.0f : (h * 0.5f);
+    uk::draw::Panel(dl, p, ImVec2(p.x + w, p.y + h), r, uk::MulAlpha(t.raised, alpha),
                     uk::MulAlpha(t.border_strong, alpha));
     const float tw = TextSizeA(f, text).x;
     dl->AddText(f, f->FontSize, ImVec2(std::round(p.x + (w - tw) * 0.5f), std::round(p.y + (h - f->FontSize) * 0.5f)),
@@ -1062,9 +1108,11 @@ void Draw(double fps) {
     PollInGameUpdateTransitions(st, upd_snap);
 
     // The window draws its own glass pane (glass_strong, readable over gameplay) instead of WindowBg.
+    const bool sw_tier = (t.tier == uk::RenderTier::Software);
+    const float win_rounding = sw_tier ? 0.0f : Dp(t.radius_lg);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Dp(12), Dp(8)));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, Dp(t.radius_lg));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, win_rounding);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(Dp(420), Dp(300)));
     constexpr ImGuiWindowFlags kWindowFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
                                               ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
@@ -1074,13 +1122,20 @@ void Draw(double fps) {
     if (visible) {
         {
             ImDrawList* dl = ImGui::GetWindowDrawList();
+            if (sw_tier) {
+                dl->Flags &= ~(ImDrawListFlags_AntiAliasedFill | ImDrawListFlags_AntiAliasedLines);
+            }
             const ImVec2 wa = ImGui::GetWindowPos();
             const ImVec2 wb(wa.x + ImGui::GetWindowSize().x, wa.y + ImGui::GetWindowSize().y);
-            const float r = Dp(t.radius_lg);
-            dl->PushClipRectFullScreen();
-            uk::draw::SoftShadow(dl, wa, wb, r, Dp(18), 0);
-            uk::draw::GlassPane(dl, wa, wb, r, uk::draw::Glass::Strong);
-            dl->PopClipRect();
+            if (sw_tier) {
+                uk::draw::Panel(dl, wa, wb, 0.0f, t.glass_strong, t.border_strong, t.surface_base);
+            } else {
+                const float r = Dp(t.radius_lg);
+                dl->PushClipRectFullScreen();
+                uk::draw::SoftShadow(dl, wa, wb, r, Dp(18), 0);
+                uk::draw::GlassPane(dl, wa, wb, r, uk::draw::Glass::Strong);
+                dl->PopClipRect();
+            }
         }
 
         if (DrawOverlayHeader(st.active_tab)) keep_open = false;
@@ -1102,6 +1157,10 @@ void Draw(double fps) {
         ImGui::PushID(st.active_tab);
         if (ImGui::BeginChild("OverlayTabBody", ImVec2(0.0f, body_h), ImGuiChildFlags_None,
                               ImGuiWindowFlags_None)) {
+            if (sw_tier) {
+                ImGui::GetWindowDrawList()->Flags &=
+                    ~(ImDrawListFlags_AntiAliasedFill | ImDrawListFlags_AntiAliasedLines);
+            }
             const int tab = st.active_tab;
             if (tab == kTabGraphics) {
                 ui_common::DrawUpscalingGraphicsPanel(st.probe, true, dirty, needs_display_apply);
