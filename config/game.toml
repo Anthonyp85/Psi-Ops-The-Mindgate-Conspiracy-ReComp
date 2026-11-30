@@ -307,6 +307,15 @@ XPP_MemoryUnitType          = 0
 # convention: a register (eax ebx ecx edx esi edi ebp) or "stack" for the next stack slot, which the callee pops
 [abi]
 
+# Both SHRX lookup helpers return a borrowed archive record in EAX.
+[[hook]]
+at = 0x2B9273
+call = "Hook_RetainPixelShader"
+
+[[hook]]
+at = 0x2B9391
+call = "Hook_RetainPixelShader"
+
 # Binary-verified CRI ADX (ADXXB Ver.1.49) host mutex, mwidle border wait & spin-blocker hooks:
 # ADXM_Lock (0x003FFBD0) and ADXM_Unlock (0x003FFC20) assume single-core Xbox real-time priority preemption
 # without a mutex, which races under Linux SCHED_OTHER and starves hMwidle in adxm_goto_mwidle_border (0x003FFC70).

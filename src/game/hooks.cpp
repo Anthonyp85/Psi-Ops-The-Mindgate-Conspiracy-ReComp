@@ -3,6 +3,7 @@
 // All addresses and ABIs are binary-verified against retail USA default.xbe (XDK 5849).
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -847,6 +849,42 @@ struct AdxmThreadLockState {
 thread_local AdxmThreadLockState t_adxm_lock{};
 
 }  // namespace
+
+// The effect objects keep these borrowed SHRX records across level loads. Preserve
+// each distinct packed pixel shader once, before the archive storage can be reused.
+void Hook_RetainPixelShader(X86Context& ctx, uint8_t* base) {
+    struct Header {
+        uint32_t definition;
+        uint32_t size;
+    };
+    using Definition = std::array<uint32_t, sizeof(gpu::PixelShader::def) / sizeof(uint32_t)>;
+    struct Record {
+        Header header;
+        Definition words;
+    };
+    Header header{};
+    if (!mem::TryRead(ctx.eax, &header, sizeof(header)) ||
+        header.size != sizeof(Definition) || header.definition != uint64_t(ctx.eax) + sizeof(Header)) {
+        return;
+    }
+    Definition words{};
+    if (!mem::TryRead(header.definition, words.data(), sizeof(words))) return;
+
+    static std::mutex mutex;
+    static std::map<Definition, uint32_t> retained;
+    std::lock_guard lock(mutex);
+    const auto found = retained.find(words);
+    if (found != retained.end()) {
+        ctx.eax = found->second;
+        return;
+    }
+    const uint32_t va = mem::AllocSystem(sizeof(Record));
+    if (!va) return;
+    const Record owned{{va + static_cast<uint32_t>(offsetof(Record, words)), header.size}, words};
+    std::memcpy(base + va, &owned, sizeof(owned));
+    retained.emplace(words, va);
+    ctx.eax = va;
+}
 
 // ADXM_Lock @ 0x003FFBD0 (full-function replacement via config/game.toml `on_true = "ret"`).
 // ABI at entry: __cdecl, 0 stack args, caller-saved eax/ecx/edx; stack cleanup: plain `ret` (`esp += 4`, 0 arg bytes popped).

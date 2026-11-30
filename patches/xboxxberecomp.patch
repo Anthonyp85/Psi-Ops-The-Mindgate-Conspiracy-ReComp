@@ -25880,7 +25880,7 @@ index 163ea09..896b369 100644
  // boot
  bool Boot(std::vector<uint8_t> xbe, const std::string& xbe_name, const std::string& game_dir, const std::string& data_dir);
 diff --git a/runtime/kernel/memory.cpp b/runtime/kernel/memory.cpp
-index 12fa1a7..0f17a4d 100644
+index 12fa1a7..fd56f94 100644
 --- a/runtime/kernel/memory.cpp
 +++ b/runtime/kernel/memory.cpp
 @@ -1,15 +1,24 @@
@@ -25971,7 +25971,7 @@ index 12fa1a7..0f17a4d 100644
      for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 1;
      return true;
  }
-@@ -78,7 +120,12 @@ void Decommit(uint32_t va, uint32_t size) {
+@@ -78,12 +120,30 @@ void Decommit(uint32_t va, uint32_t size) {
      uint32_t first = va & ~(kPage - 1);
      uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
      std::lock_guard<std::recursive_mutex> lock(g_lock);
@@ -25984,7 +25984,25 @@ index 12fa1a7..0f17a4d 100644
      for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 0;
  }
  
-@@ -256,6 +303,7 @@ uint32_t AllocateVirtual(uint32_t& base, uint32_t& size, uint32_t type, uint32_t
+ bool IsCommitted(uint32_t va) { return InPhysical(va) || g_committed[va >> 12] != 0; }
+ 
++bool TryRead(uint64_t va, void* destination, uint32_t size) {
++    constexpr uint64_t end_of_space = 1ull << 32;
++    if (!g_base || !destination || !size || va < kUserLow || va >= end_of_space || size > end_of_space - va)
++        return false;
++    std::lock_guard<std::recursive_mutex> lock(g_lock);
++    const uint64_t end = va + size;
++    for (uint64_t page = va & ~uint64_t(kPage - 1); page < end; page += kPage) {
++        if (!IsCommitted(static_cast<uint32_t>(page))) return false;
++    }
++    std::memcpy(destination, g_base + va, size);
++    return true;
++}
++
+ // first fit allocator over a guest range
+ class Ranges {
+ public:
+@@ -256,6 +316,7 @@ uint32_t AllocateVirtual(uint32_t& base, uint32_t& size, uint32_t type, uint32_t
          uint32_t end = (base + size + kPage - 1) & ~(kPage - 1);
          if (end > start + r->size) return 0xC0000018;  // STATUS_CONFLICTING_ADDRESSES
          Commit(first, end - first);
@@ -25992,7 +26010,7 @@ index 12fa1a7..0f17a4d 100644
          for (uint32_t p = first; p < end; p += kPage) r->commit[(p - start) / kPage] = 1;
          base = first;
          size = end - first;
-@@ -330,11 +378,14 @@ uint32_t AllocContiguous(uint32_t size, uint32_t lowest, uint32_t highest, uint3
+@@ -330,11 +391,14 @@ uint32_t AllocContiguous(uint32_t size, uint32_t lowest, uint32_t highest, uint3
          return 0;
      }
      Commit(a, size);
@@ -26007,7 +26025,7 @@ index 12fa1a7..0f17a4d 100644
      std::lock_guard<std::recursive_mutex> lock(g_lock);
      uint32_t size;
      if (g_contig.Free(va, &size)) Decommit(va, size);
-@@ -379,6 +430,8 @@ void FreeStack(uint32_t top) {
+@@ -379,6 +443,8 @@ void FreeStack(uint32_t top) {
  }
  
  uint32_t AllocationSize(uint32_t va) {
@@ -26016,6 +26034,19 @@ index 12fa1a7..0f17a4d 100644
      std::lock_guard<std::recursive_mutex> lock(g_lock);
      if (uint32_t s = g_contig.SizeOf(va)) return s;
      if (uint32_t s = g_system.SizeOf(va)) return s;
+diff --git a/runtime/kernel/memory.h b/runtime/kernel/memory.h
+index 019aaff..9f497c1 100644
+--- a/runtime/kernel/memory.h
++++ b/runtime/kernel/memory.h
+@@ -25,6 +25,8 @@ uint8_t* Base();
+ bool Commit(uint32_t va, uint32_t size);
+ void Decommit(uint32_t va, uint32_t size);
+ bool IsCommitted(uint32_t va);
++// Copy a complete guest span while its pages are pinned against decommit.
++bool TryRead(uint64_t va, void* destination, uint32_t size);
+ 
+ // user virtual space, NTSTATUS results
+ uint32_t AllocateVirtual(uint32_t& base, uint32_t& size, uint32_t type, uint32_t protect);
 diff --git a/runtime/kernel/objects.cpp b/runtime/kernel/objects.cpp
 index 4974985..fee2d55 100644
 --- a/runtime/kernel/objects.cpp
@@ -27130,7 +27161,7 @@ index 3bdfad2..ed139e2 100644
  #include <cstring>
  #include <string>
 diff --git a/runtime/xdk/d3d8.cpp b/runtime/xdk/d3d8.cpp
-index caf6cc5..c9d329c 100644
+index caf6cc5..5486f34 100644
 --- a/runtime/xdk/d3d8.cpp
 +++ b/runtime/xdk/d3d8.cpp
 @@ -1,5 +1,6 @@
@@ -27684,7 +27715,7 @@ index caf6cc5..c9d329c 100644
 +                SetDev(XDK_CDevice_GammaPending + i * 4, 0);
 +                g_backend->SetGamma(static_cast<const uint8_t*>(HostPtr(kDevice + XDK_CDevice_GammaRamps + i * 0x300)));
 +            }
-         }
++        }
 +        Walk(Dev(kDevPush));  // reports asked for at the end of the frame
 +        uint32_t present_buf = g_copy_mode ? g_buffers[0] : g_buffers[1];
 +        if (g_backend) g_backend->Present(SurfaceOf(present_buf));
@@ -27709,7 +27740,7 @@ index caf6cc5..c9d329c 100644
 +            W32(g_buffers[0] + 4, data);
 +            W32(g_buffers[0] + 8, lk);
 +            g_state.rt = SurfaceOf(Dev(kDevRenderTarget));
-+        }
+         }
 +        n = Dev(kDevSwapCount) + 1;
 +        SetDev(kDevSwapCount, n);
      }
@@ -27750,6 +27781,54 @@ index caf6cc5..c9d329c 100644
      return 0;
  }
  
+@@ -1152,24 +1471,37 @@ HLE_STDCALL(D3DDevice_DeletePixelShader, 1) {
+ 
+ HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
+     std::lock_guard<std::recursive_mutex> lock(g_lock);
+-    g_state.ps = nullptr;
+-    if (!a[0]) return 0;
+-    auto it = g_ps.find(a[0]);
++    const uint32_t handle = a[0];
++    if (!handle) {
++        g_state.ps.reset();
++        return 0;
++    }
++    auto it = g_ps.find(handle);
+     if (it != g_ps.end()) {
+         g_state.ps = it->second;
+     } else if (XDK_PixelShader_Definition != xdk::kUnknown) {
+         // made by library code the title inlined: the object points at its definition, handles are reused
+         static std::unordered_map<uint32_t, std::shared_ptr<gpu::PixelShader>> made;
+-        const void* def = HostPtr(R32(a[0] + XDK_PixelShader_Definition));
+-        auto& ps = made[a[0]];
+-        if (!ps || std::memcmp(ps->def, def, sizeof(ps->def))) {
+-            ps = std::make_shared<gpu::PixelShader>();
+-            ps->handle = a[0];
+-            std::memcpy(ps->def, def, sizeof(ps->def));
++        uint32_t definition = 0;
++        gpu::PixelShader snapshot;
++        if (!mem::TryRead(uint64_t(handle) + XDK_PixelShader_Definition, &definition, sizeof(definition)) ||
++            !mem::TryRead(definition, snapshot.def, sizeof(snapshot.def))) {
++            static unsigned reports = 0;
++            if (reports < 8) {
++                ++reports;
++                LOGR("d3d: rejected unreadable pixel shader (handle %08X, definition %08X)", handle, definition);
++            }
++            return 0;
++        }
++        auto& ps = made[handle];
++        if (!ps || std::memcmp(ps->def, snapshot.def, sizeof(snapshot.def))) {
++            snapshot.handle = handle;
++            ps = std::make_shared<gpu::PixelShader>(snapshot);
+         }
+         g_state.ps = ps;
+     } else {
+-        LOG_FIRST(8, "d3d: SetPixelShader with unknown handle %08X", a[0]);
++        g_state.ps.reset();
++        LOG_FIRST(8, "d3d: SetPixelShader with unknown handle %08X", handle);
+         return 0;
+     }
+     // the definition loads the combiner state like the XDK pushes it
 diff --git a/runtime/xdk/d3d8.h b/runtime/xdk/d3d8.h
 index 977d028..76a3fd5 100644
 --- a/runtime/xdk/d3d8.h

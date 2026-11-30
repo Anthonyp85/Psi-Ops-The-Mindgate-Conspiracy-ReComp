@@ -30,9 +30,9 @@
 
 #include <toml++/toml.hpp>
 
-static_assert(PSIOPS_VERSION_MAJOR == 1 && PSIOPS_VERSION_MINOR == 3 && PSIOPS_VERSION_PATCH == 0 &&
-                  std::string_view(PSIOPS_VERSION_STR) == "1.3.0",
-              "Keep game_info.cpp, version.h, and CMakeLists.txt synchronized (v1.3.0)");
+static_assert(PSIOPS_VERSION_MAJOR == 1 && PSIOPS_VERSION_MINOR == 3 && PSIOPS_VERSION_PATCH == 1 &&
+                  std::string_view(PSIOPS_VERSION_STR) == "1.3.1",
+              "Keep game_info.cpp, version.h, and CMakeLists.txt synchronized (v1.3.1)");
 
 uint32_t PsiOpsLiveCameraVa();
 uint64_t PsiOpsConsumeMkbActionsFired();

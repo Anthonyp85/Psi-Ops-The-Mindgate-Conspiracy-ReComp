@@ -427,6 +427,7 @@ def execute_session(
     timeout_s: int,
     wsl_distro: str,
     dry_run: bool,
+    strict_full_lifecycle: bool = True,
 ) -> tuple[ReplayRunResult, StateLogSummary | None]:
     res = ReplayRunResult(
         name=name,
@@ -585,7 +586,7 @@ def execute_session(
     res.errors.extend(_check_log_clean(log_text))
 
     summary = parse_state_log(state_log)
-    lc_errs, lc_warns = validate_lifecycle(summary, strict_full_lifecycle=True)
+    lc_errs, lc_warns = validate_lifecycle(summary, strict_full_lifecycle=strict_full_lifecycle)
     res.errors.extend(lc_errs)
     res.warnings.extend(lc_warns)
     res.summary = {

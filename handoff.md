@@ -1,6 +1,9 @@
 # handoff.md — Psi-Ops: The Mindgate Conspiracy Static Recompilation
 
 ## Current Milestone & Status
+
+The `v1.3.1` patch fixes the crash at the end of mission one. Windows 11 and native Ubuntu 22.04 each passed two transitions and loaded the resulting checkpoint. Reporter confirmation on Windows 10 is pending. [Issue 7 verification](docs/issue-7-mission-transition.md)
+
 - **Milestone 1 (Dual-Platform Foundation + Title-Screen Boot):** **COMPLETE & QA-SIGNED OFF**
 - **Milestone 2 (Crash Fixes, Authentic Playable 3D Gameplay & Native Linux Vulkan 1.2 Bring-Up):** **COMPLETE & QA-SIGNED OFF** (`6/6` cumulative Win64 D3D12 + Linux Vulkan 1.2 gameplay runs PASS, `1.00x` speed verified)
 - **Milestone 3 (Controller Polish, Native-PC Mouse & Keyboard Controls & Deterministic Replay):** **COMPLETE & QA-SIGNED OFF** (`4/4` M&K PASS + `11/11` `.rec` replay PASS)
